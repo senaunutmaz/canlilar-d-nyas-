@@ -106,5 +106,5 @@
 
 /* Dark nature tiles filter for keyless OpenStreetMap (optional tile toggle) */
 .dark-nature-tiles {
-  filter: brightness(0.65) invert(1) contrast(1.3) hue-rotate(200deg) saturate(0.4) brightness(0.85);
+  filter: invert(1) contrast(1.25) hue-rotate(200deg) saturate(0.4) brightness(0.75);
 }

@@ -402,6 +402,18 @@ export const SpeciesComparison: React.FC<SpeciesComparisonProps> = ({
               <span className="text-sm font-bold text-[#1E332B] truncate block">{p.regionalStats[0]?.region || '—'}</span>
             </div>
           </div>
+
+          {p.dataQualityNotice && (
+            <div
+              className={`mt-4 p-2.5 rounded-xl border text-[11px] leading-relaxed ${
+                p.totalRecords === 0
+                  ? 'bg-[#FDF6EC] border-[#F3D9B5] text-[#6E4716]'
+                  : 'bg-white/90 border-[#D6E4DC] text-[#556B62]'
+              }`}
+            >
+              {p.dataQualityNotice}
+            </div>
+          )}
         </div>
 
         {/* Specimen B (Secondary) */}
@@ -470,6 +482,18 @@ export const SpeciesComparison: React.FC<SpeciesComparisonProps> = ({
                   <span className="text-sm font-bold text-[#1E332B] truncate block">{validSecondary.regionalStats[0]?.region || '—'}</span>
                 </div>
               </div>
+
+              {validSecondary.dataQualityNotice && (
+                <div
+                  className={`mt-4 p-2.5 rounded-xl border text-[11px] leading-relaxed ${
+                    validSecondary.totalRecords === 0
+                      ? 'bg-[#FFFDF9] border-[#E7C288] text-[#6E4716]'
+                      : 'bg-white/90 border-[#F3D9B5] text-[#6E4716]'
+                  }`}
+                >
+                  {validSecondary.dataQualityNotice}
+                </div>
+              )}
             </>
           ) : (
             <div className="py-12 text-center text-[#6E4716]">

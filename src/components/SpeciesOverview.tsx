@@ -297,11 +297,25 @@ export const SpeciesOverview: React.FC<SpeciesOverviewProps> = ({ analysis }) =>
 
           {/* Örneklem ve Veri Kalitesi Bildirimi */}
           {dataQualityNotice && (
-            <div className="mt-2 p-3.5 bg-[#ECF6FA] border border-[#B9DDEB] rounded-xl flex items-start gap-3 text-xs text-[#1E332B] leading-relaxed">
-              <FileText className="w-4 h-4 text-[#1B6884] shrink-0 mt-0.5" />
+            <div
+              className={`mt-2 p-3.5 rounded-xl flex items-start gap-3 text-xs leading-relaxed border ${
+                totalRecords === 0
+                  ? 'bg-[#FDF6EC] border-[#F3D9B5] text-[#6E4716]'
+                  : 'bg-[#ECF6FA] border-[#B9DDEB] text-[#1E332B]'
+              }`}
+            >
+              <FileText
+                className={`w-4 h-4 shrink-0 mt-0.5 ${
+                  totalRecords === 0 ? 'text-[#9A631A]' : 'text-[#1B6884]'
+                }`}
+              />
               <div>
-                <strong className="font-semibold text-[#1B576E] block mb-0.5">
-                  Veri Kapsamı & Örneklem Notu:
+                <strong
+                  className={`font-semibold block mb-0.5 ${
+                    totalRecords === 0 ? 'text-[#59380D]' : 'text-[#1B576E]'
+                  }`}
+                >
+                  {totalRecords === 0 ? 'Veri Kapsamı Uyarısı (0 Kayıt):' : 'Veri Kapsamı & Örneklem Notu:'}
                 </strong>
                 <span>{dataQualityNotice}</span>
               </div>

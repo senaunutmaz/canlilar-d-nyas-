@@ -3,14 +3,17 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import { GoogleGenAI, Type, FunctionDeclaration } from '@google/genai';
-import { 
-  fetchSpeciesAnalysis, 
-  matchSpecies, 
-  extractSpeciesAndParameters,
-  COMMON_TURKISH_SPECIES,
+import {
+  fetchSpeciesAnalysis,
+  matchSpecies,
   verifyImageAssetUrl,
   ImageAssetVerificationResult
 } from './src/services/gbif.ts';
+import {
+  extractLatinBinomials,
+  extractSegmentCandidatesFromRegistry,
+  resolveAmbiguityRule,
+} from './src/services/taxonomyRegistry.ts';
 import { SpeciesAnalysis, ResearchParameters } from './src/types/biodiversity.ts';
 
 dotenv.config();
@@ -114,223 +117,21 @@ interface AgentQueryResolution {
   isComparison: boolean;
 }
 
-const AGENT_STOP_WORDS = new Set([
-  've', 'ile', 'veya', 'ya', 'da', 'de', 'ki', 'mi', 'mı', 'mu', 'mü', 'için', 'göre', 'kadar', 'üzerine',
-  'hakkında', 'karşı', 'ancak', 'fakat', 'ama', 'ise', 'olan', 'olarak', 'bu', 'şu', 'o', 'bir', 'en', 'çok',
-  'fazla', 'az', 'tüm', 'bütün', 'son', 'ilk', 'yeni', 'eski',
-  'türkiye', 'türkiyede', 'türkiyedeki', 'turkiye', 'turkiyede', 'turkiyedeki', 'turkey', 'anadolu', 'anadoluda',
-  'küresel', 'kuresel', 'dünya', 'dunya', 'dünyada', 'dunyada', 'dünyadaki', 'global', 'worldwide', 'world',
-  'tür', 'türü', 'türün', 'türünün', 'türünü', 'türler', 'türleri', 'türlerini', 'türlerin', 'species',
-  'canlı', 'canlısı', 'canlısının', 'canlılar', 'canlıların', 'hayvan', 'hayvanı', 'hayvanın', 'hayvanlar',
-  'kayıt', 'kaydı', 'kayıtlar', 'kayıtları', 'kayıtlarını', 'kayıtlarında', 'records', 'occurrences',
-  'gözlem', 'gözlemi', 'gözlemler', 'gözlemleri', 'gözlemlerini', 'gözlemlerinin', 'gözlemlenen', 'observations',
-  'dağılım', 'dağılımı', 'dağılımını', 'dağılımının', 'yayılış', 'yayılışı', 'yayılışını', 'distribution',
-  'analiz', 'analizi', 'analizini', 'incele', 'araştır', 'göster', 'getir', 'bul', 'listele', 'açıkla', 'belirle',
-  'ver', 'veri', 'verileri', 'verilerini', 'bilgi', 'rapor', 'raporu', 'özet', 'özeti',
-  'karşılaştır', 'kıyasla', 'kıyas', 'fark', 'farkı', 'farkları', 'vs', 'versus', 'arasında',
-  'yıl', 'yılı', 'yılın', 'yıllar', 'yıllara', 'yıllık', 'yıllardaki', 'yılda', 'yıldaki', 'yılından', 'sonra', 'itibaren',
-  'il', 'ili', 'iller', 'illeri', 'illerde', 'bölge', 'bölgesi', 'bölgeler', 'bölgelerde', 'nerede', 'hangi', 'nedir',
-  'yoğunluk', 'yoğunluğu', 'trend', 'değişim', 'değişimi', 'artış', 'azalış', 'sıcak', 'nokta', 'noktalar',
-  'gbif', 'inaturalist', 'iucn', 'harita', 'atlas', 'durum', 'durumu', 'koruma', 'statü', 'statüsü',
-  'the', 'and', 'for', 'with', 'in', 'of', 'on', 'to', 'show', 'analyze', 'compare', 'data', 'et', 'yap', 'ol',
-  'daki', 'deki', 'taki', 'teki', 'nın', 'nin', 'nun', 'nün', 'dan', 'den', 'tan', 'ten', 'lar', 'ler',
-  'lara', 'lere', 'ların', 'lerin', 'ları', 'leri', 'ya', 'ye', 'yı', 'yi',
-]);
+// Ajan taksonomi durak kelimeleri, belirsiz genel ad kuralları ve uzunluk öncelikli maskeleme ./src/services/taxonomyRegistry.ts üzerinden sağlanır.
 
-const AMBIGUOUS_GENERIC_ANIMALS: Array<{
-  pattern: RegExp;
-  qualifierPattern?: RegExp;
-  label: string;
-  suggestions: string[];
-}> = [
-  {
-    pattern: /(?:^|[^\p{L}])kartal(?:lar|ları|ların|ı|ın|a|da)?(?=[^\p{L}]|$)/iu,
-    qualifierPattern: /(?:^|[^\p{L}])(kaya\s+kartal[ıi]?|[sş]ah\s+kartal[ıi]?|bal[ıi]k\s+kartal[ıi]?|y[ıi]lan\s+kartal[ıi]?|bozk[ıi]r\s+kartal[ıi]?|ak\s+kuyruklu\s+kartal|c[üu]ce\s+kartal|alt[ıi]n\s+kartal)(?=[^\p{L}]|$)/iu,
-    label: 'Kartal',
-    suggestions: ['Kaya Kartalı (Aquila chrysaetos)', 'Şah Kartal (Aquila heliaca)'],
-  },
-  {
-    pattern: /(?:^|[^\p{L}])geyik(?:ler|leri|lerin|i|in|e|te)?(?=[^\p{L}]|$)/iu,
-    qualifierPattern: /(?:^|[^\p{L}])(k[ıi]z[ıi]l\s+geyik|ala\s*geyik|ren\s+geyi[gğ]i|kafkas\s+geyi[gğ]i)(?=[^\p{L}]|$)/iu,
-    label: 'Geyik',
-    suggestions: ['Kızıl Geyik (Cervus elaphus)', 'Alageyik (Dama dama)', 'Karaca (Capreolus capreolus)'],
-  },
-  {
-    pattern: /(?:^|[^\p{L}])ay[ıi](?:lar|ları|ların|y[ıi]|n[ıi]n|da)?(?=[^\p{L}]|$)/iu,
-    qualifierPattern: /(?:^|[^\p{L}])(boz\s*ay[ıi]|kutup\s+ay[ıi]s[ıi]|kara\s+ay[ıi]|g[öo]zl[üu]kl[üu]\s+ay[ıi]|malay\s+ay[ıi]s[ıi]|panda\s+ay[ıi]s[ıi])(?=[^\p{L}]|$)/iu,
-    label: 'Ayı',
-    suggestions: ['Bozayı (Ursus arctos)', 'Kutup Ayısı (Ursus maritimus)'],
-  },
-  {
-    pattern: /(?:^|[^\p{L}])kaplumba[gğ]a(?:lar|ları|ların|y[ıi]|n[ıi]n|da)?(?=[^\p{L}]|$)/iu,
-    qualifierPattern: /(?:^|[^\p{L}])(caretta|deniz\s+kaplumba[gğ]as[ıi]|ye[sş]il\s+deniz\s+kaplumba[gğ]as[ıi]|iriba[sş]|tosba[gğ]a|nil\s+kaplumba[gğ]as[ıi])(?=[^\p{L}]|$)/iu,
-    label: 'Kaplumbağa',
-    suggestions: ['İribaş Deniz Kaplumbağası (Caretta caretta)', 'Yeşil Deniz Kaplumbağası (Chelonia mydas)', 'Adi Tosbağa (Testudo graeca)'],
-  },
-  {
-    pattern: /(?:^|[^\p{L}])fok(?:lar|ları|ların|u|un|ta)?(?=[^\p{L}]|$)/iu,
-    qualifierPattern: /(?:^|[^\p{L}])(akdeniz\s+foku|deniz\s+foku|ke[sş]i[sş]\s+foku)(?=[^\p{L}]|$)/iu,
-    label: 'Fok',
-    suggestions: ['Akdeniz Foku (Monachus monachus)'],
-  },
-  {
-    pattern: /(?:^|[^\p{L}])(ku[sş]|bal[ıi]k|y[ıi]lan|b[öo]cek|[öo]r[üu]mcek|kertenkele|kurba[gğ]a)(?:lar|ler|ları|leri|ların|lerin|u|ü|ı|i)?(?=[^\p{L}]|$)/iu,
-    qualifierPattern: /(?:^|[^\p{L}])(toy\s+ku[sş]u|toros\s+kurba[gğ]as[ıi]|k[öo]pekbal[ıi][gğ][ıi]|balina\s+k[öo]pekbal[ıi][gğ][ıi]|y[ıi]lan\s+kartal[ıi]?)(?=[^\p{L}]|$)/iu,
-    label: 'Genel hayvan grubu',
-    suggestions: ['Kelaynak (Geronticus eremita)', 'Toros Kurbağası (Rana holtzi)', 'Büyük Beyaz Köpekbalığı (Carcharodon carcharias)'],
-  },
-];
 
-function stripTurkishNounSuffixes(word: string): string[] {
-  const lower = word.toLocaleLowerCase('tr-TR').trim();
-  const variants = new Set<string>([lower]);
-
-  // Türkçe iyelik / hal / çoğul ekleri için kademeli temizleme
-  const suffixes = [
-    'larının', 'lerinin', 'larından', 'lerinden', 'larına', 'lerine',
-    'ların', 'lerin', 'ları', 'leri', 'lar', 'ler',
-    'sının', 'sinin', 'sunun', 'sünün', 'sını', 'sini', 'sunu', 'sünü',
-    'nın', 'nin', 'nun', 'nün', 'ın', 'in', 'un', 'ün',
-    'daki', 'deki', 'taki', 'teki', 'dan', 'den', 'tan', 'ten',
-    'da', 'de', 'ta', 'te', 'ya', 'ye', 'yı', 'yi', 'yu', 'yü',
-    'a', 'e', 'ı', 'i', 'u', 'ü', 's',
-  ];
-
-  for (const sfx of suffixes) {
-    if (lower.length > sfx.length + 2 && lower.endsWith(sfx)) {
-      const stem = lower.slice(0, -sfx.length);
-      variants.add(stem);
-      if (stem.endsWith('ğ')) {
-        variants.add(stem.slice(0, -1) + 'k');
-      }
-      if (stem.endsWith('d')) {
-        variants.add(stem.slice(0, -1) + 't');
-      }
-      if (stem.endsWith('b')) {
-        variants.add(stem.slice(0, -1) + 'p');
-      }
-      if (stem.endsWith('c')) {
-        variants.add(stem.slice(0, -1) + 'ç');
-      }
-    }
+function normalizeCountryCode(rawCountry: unknown, fallbackCode: string = 'TR'): string {
+  if (rawCountry === undefined || rawCountry === null || typeof rawCountry !== 'string') {
+    return fallbackCode;
   }
-
-  return Array.from(variants);
-}
-
-function extractLatinBinomials(text: string): string[] {
-  // Kesme işaretlerini (') boşluğa çevirme; "Türkiye'deki" gibi eklerin "deki" olarak sahte Latince token üretmesini önle
-  const tokens = text
-    .replace(/["`.,;:!?()[\]{}]/g, ' ')
-    .split(/\s+/)
-    .map(t => t.trim())
-    .filter(Boolean);
-
-  const candidates: string[] = [];
-  const seen = new Set<string>();
-
-  for (let i = 0; i < tokens.length - 1; i++) {
-    const w1 = tokens[i];
-    const w2Raw = tokens[i + 1];
-    // Cins adı kesme işareti içeremez; tür epiteti sonunda Türkçe ek varsa ("arctos'un") temizle
-    const w2 = w2Raw.replace(/['’][a-zA-ZçğıöşüÇĞİÖŞÜ]+$/u, '');
-    // Latince ikili ad: yalnızca ASCII harflerden oluşmalı ve durak kelime olmamalı
-    if (!/^[a-zA-Z]{3,25}$/.test(w1) || !/^[a-zA-Z]{3,25}$/.test(w2)) continue;
-    const l1 = w1.toLowerCase();
-    const l2 = w2.toLowerCase();
-    if (AGENT_STOP_WORDS.has(l1) || AGENT_STOP_WORDS.has(l2)) continue;
-
-    const formatted = `${l1.charAt(0).toUpperCase()}${l1.slice(1)} ${l2}`;
-    if (!seen.has(formatted)) {
-      seen.add(formatted);
-      candidates.push(formatted);
-    }
+  const trimmed = rawCountry.trim().toUpperCase();
+  if (!trimmed) {
+    return '';
   }
-
-  return candidates;
-}
-
-function extractSegmentCandidates(segment: string): string[] {
-  const candidates: string[] = [];
-  const seen = new Set<string>();
-  const addCandidate = (c: string) => {
-    const clean = c.trim();
-    if (!clean || clean.length < 2) return;
-    const key = clean.toLocaleLowerCase('tr-TR');
-    if (!seen.has(key)) {
-      seen.add(key);
-      candidates.push(clean);
-    }
-  };
-
-  // 1. Önce Latince ikili ad adayları (küçük harf dahil)
-  for (const b of extractLatinBinomials(segment)) {
-    addCandidate(b);
+  if (trimmed === 'GLOBAL' || trimmed === 'WORLD' || trimmed === 'WORLDWIDE' || trimmed === 'ALL') {
+    return '';
   }
-
-  // 2. Uzunluk sırasına göre COMMON_TURKISH_SPECIES eşleşmeleri (örn. "su samuru", "akdeniz foku")
-  const segmentLower = segment.toLocaleLowerCase('tr-TR');
-  const dictEntries = Object.entries(COMMON_TURKISH_SPECIES).sort((a, b) => b[0].length - a[0].length);
-  for (const [key, val] of dictEntries) {
-    const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const regex = new RegExp(`(?:^|[^\\p{L}])${escaped}(?:lar|ler|ları|leri|nın|nin|nun|nün|ın|in|un|ün|u|ü|ı|i|a|e|da|de)?(?:[^\\p{L}]|$)`, 'iu');
-    if (regex.test(segmentLower)) {
-      addCandidate(val.scientificName);
-    }
-  }
-
-  // 3. Mevcut extractSpeciesAndParameters kural tabanlı yakalaması
-  const legacyRuleHint = extractSpeciesAndParameters(segment, 'TR');
-  if (legacyRuleHint.foundSpecies && legacyRuleHint.resolvedScientificName) {
-    addCandidate(legacyRuleHint.resolvedScientificName);
-  }
-
-  // 4. Durak kelimeleri ve ekleri temizleyerek kalan ifadelerden dinamik aday üret
-  const rawTokens = segment
-    .replace(/['’"`.,;:!?()[\]{}]/g, ' ')
-    .split(/\s+/)
-    .map(t => t.trim())
-    .filter(t => t.length >= 2 && !/^\d+$/.test(t));
-
-  const contentTokens: string[] = [];
-  for (const token of rawTokens) {
-    const lowerToken = token.toLocaleLowerCase('tr-TR');
-    if (AGENT_STOP_WORDS.has(lowerToken)) continue;
-    // Gövdeye indirilmiş formu da durak kelime mi kontrol et (örn. "gözlemlerini")
-    const stems = stripTurkishNounSuffixes(lowerToken);
-    if (stems.some(st => AGENT_STOP_WORDS.has(st))) continue;
-    contentTokens.push(token);
-  }
-
-  if (contentTokens.length > 0) {
-    // Çok kelimeli içerik öbeğini ve 2'li/1'li pencereleri dene
-    if (contentTokens.length <= 4) {
-      addCandidate(contentTokens.join(' '));
-    }
-    for (let len = Math.min(3, contentTokens.length); len >= 1; len--) {
-      for (let i = 0; i <= contentTokens.length - len; i++) {
-        const slice = contentTokens.slice(i, i + len);
-        if (len === 1) {
-          for (const stem of stripTurkishNounSuffixes(slice[0])) {
-            if (!AGENT_STOP_WORDS.has(stem) && stem.length >= 3) {
-              addCandidate(stem);
-            }
-          }
-        } else {
-          // Son kelimenin çekim ekini de soyarak dene (örn: "su samurunu" -> "su samuru")
-          const lastStems = stripTurkishNounSuffixes(slice[slice.length - 1]);
-          addCandidate(slice.join(' '));
-          for (const ls of lastStems) {
-            if (!AGENT_STOP_WORDS.has(ls)) {
-              addCandidate([...slice.slice(0, -1), ls].join(' '));
-            }
-          }
-        }
-      }
-    }
-  }
-
-  return candidates;
+  return trimmed;
 }
 
 export async function resolveAgentResearchQuery(
@@ -354,8 +155,14 @@ export async function resolveAgentResearchQuery(
     .trim();
 
   // 1. Ülke / Coğrafya parametresi
-  let country = defaultCountry === 'TR' ? 'Türkiye' : 'Küresel / Tüm Dünya';
-  let countryCode = defaultCountry === 'TR' ? 'TR' : '';
+  const normalizedDefaultCountry = normalizeCountryCode(defaultCountry, 'TR');
+  let countryCode = normalizedDefaultCountry;
+  let country =
+    normalizedDefaultCountry === 'TR'
+      ? 'Türkiye'
+      : normalizedDefaultCountry === ''
+        ? 'Küresel / Tüm Dünya'
+        : normalizedDefaultCountry;
 
   if (/\b(küresel|kuresel|dünya(?:'da|da|'daki|daki|\s+genelinde)?|global|worldwide|tüm\s+dünya)\b/iu.test(normalized)) {
     country = 'Küresel / Tüm Dünya';
@@ -423,15 +230,14 @@ export async function resolveAgentResearchQuery(
   // 4. Belirsiz genel yaygın ad kontrolü (Latince binominal yoksa)
   const rawBinomials = extractLatinBinomials(normalized);
   if (rawBinomials.length === 0) {
-    for (const amb of AMBIGUOUS_GENERIC_ANIMALS) {
-      if (amb.pattern.test(normalized) && (!amb.qualifierPattern || !amb.qualifierPattern.test(normalized))) {
-        return {
-          foundSpecies: false,
-          requiresClarification: true,
-          isComparison,
-          error: `"${amb.label}" ifadesi birden fazla farklı türü kapsayabilir. Yanlış bir türe yönlendirmemek için lütfen incelemek istediğiniz türü netleştirin. Örnekler: ${amb.suggestions.join(', ')}.`,
-        };
-      }
+    const amb = resolveAmbiguityRule(normalized, { requireClarificationOnly: true });
+    if (amb) {
+      return {
+        foundSpecies: false,
+        requiresClarification: true,
+        isComparison,
+        error: `"${amb.label}" ifadesi birden fazla farklı türü kapsayabilir. Yanlış bir türe yönlendirmemek için lütfen incelemek istediğiniz türü netleştirin. Örnekler: ${amb.suggestions.join(', ')}.`,
+      };
     }
   }
 
@@ -466,14 +272,14 @@ export async function resolveAgentResearchQuery(
 
   if (clauses.length > 1) {
     for (const clause of clauses) {
-      const clauseCandidates = extractSegmentCandidates(clause);
+      const clauseCandidates = extractSegmentCandidatesFromRegistry(clause);
       await verifyAndCollect(clauseCandidates, 1);
       if (resolvedList.length >= 2) break;
     }
   }
 
   if (resolvedList.length === 0 || (isComparison && resolvedList.length < 2)) {
-    const fullCandidates = extractSegmentCandidates(normalized);
+    const fullCandidates = extractSegmentCandidatesFromRegistry(normalized);
     await verifyAndCollect(fullCandidates, isComparison ? 2 - resolvedList.length : 1);
   }
 
@@ -775,8 +581,11 @@ GBIF Gerçek Verileri (1. Tür):
               resData = await matchSpecies(spName);
             } else if (call.name === 'fetchGbifSpeciesData') {
               const spName = (call.args as any)?.scientificOrCommonName || params.scientificName;
+              const rawToolCountry = (call.args as any)?.countryCode;
               resData = await fetchSpeciesAnalysis(spName, {
-                countryCode: (call.args as any)?.countryCode || params.countryCode,
+                countryCode: rawToolCountry !== undefined
+                  ? normalizeCountryCode(rawToolCountry, params.countryCode)
+                  : params.countryCode,
                 startYear: (call.args as any)?.startYear,
                 endYear: (call.args as any)?.endYear,
               });
@@ -943,13 +752,13 @@ ${topRegionsText || 'Bölgesel veri bulunamadı.'}`;
 // Direct Species Query Endpoint
 app.get('/api/species/:name', async (req: Request, res: Response): Promise<void> => {
   const { name } = req.params;
-  const country = (req.query.country as string) || 'TR';
+  const countryCode = normalizeCountryCode(req.query.country, 'TR');
   const startYear = req.query.startYear ? parseInt(req.query.startYear as string, 10) : undefined;
   const endYear = req.query.endYear ? parseInt(req.query.endYear as string, 10) : undefined;
 
   try {
     const analysis = await fetchSpeciesAnalysis(name, {
-      countryCode: country === 'GLOBAL' ? '' : country,
+      countryCode,
       startYear,
       endYear,
       fetchExtraPages: true,
@@ -978,10 +787,11 @@ app.post('/api/species/compare', async (req: Request, res: Response): Promise<vo
     res.status(400).json({ error: 'Lütfen karşılaştırılacak iki canlı türünü belirtin.' });
     return;
   }
+  const countryCode = normalizeCountryCode(country, 'TR');
   try {
     const [analysisA, analysisB] = await Promise.all([
-      fetchSpeciesAnalysis(speciesA, { countryCode: country === 'GLOBAL' ? '' : country }),
-      fetchSpeciesAnalysis(speciesB, { countryCode: country === 'GLOBAL' ? '' : country }),
+      fetchSpeciesAnalysis(speciesA, { countryCode }),
+      fetchSpeciesAnalysis(speciesB, { countryCode }),
     ]);
     res.json({
       success: true,
@@ -1095,6 +905,16 @@ app.post('/api/media/verify-batch', async (req: Request, res: Response): Promise
   res.json({ results });
 });
 
+// Unmatched /api/* endpoints always return JSON 404 instead of HTML/SPA fallback
+app.use('/api', (req: Request, res: Response): void => {
+  res.status(404).json({
+    error: 'API uç noktası bulunamadı.',
+    method: req.method,
+    originalUrl: req.originalUrl,
+    path: req.originalUrl || req.url,
+  });
+});
+
 // Start Full-Stack Server
 async function startServer() {
   if (process.env.NODE_ENV !== 'production') {
@@ -1118,11 +938,27 @@ async function startServer() {
   });
 }
 
-// Export Express app for Vercel serverless runtime
+function isDirectExecution(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    const resolvedEntry = path.resolve(entry);
+    const resolvedSelf = path.resolve(__filename);
+    return (
+      resolvedEntry === resolvedSelf ||
+      resolvedEntry === resolvedSelf.replace(/\.[cm]?tsx?$/i, '')
+    );
+  } catch {
+    return false;
+  }
+}
+
+// Export Express app for Vercel serverless runtime & tests
+export { app, startServer };
 export default app;
 
-// Only start standalone HTTP server when not in serverless Vercel environment
-if (!process.env.VERCEL) {
+// Only start standalone HTTP server when executed directly and not in Vercel serverless runtime
+if (isDirectExecution() && !process.env.VERCEL) {
   startServer().catch((err) => {
     console.error('Server başlatılamadı:', err);
   });

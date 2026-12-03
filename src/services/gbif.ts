@@ -23,6 +23,65 @@ import {
   SubgroupMemberCursor,
   SubgroupPaginationMeta
 } from '../types/biodiversity';
+import {
+  DomesticPolicy,
+  AmbiguityBehaviorMode,
+  TaxonRegistrySpeciesEntry,
+  TaxonRegistryAmbiguityRule,
+  TAXONOMY_SPECIES_REGISTRY,
+  CommonSpeciesEntry,
+  COMMON_TURKISH_SPECIES,
+  BILINGUAL_SPECIES_ENTRIES,
+  SpeciesRule,
+  SPECIES_RECOGNITION_RULES,
+  TaxonGroupMemberSpec,
+  TaxonGroupSubgroupProfile,
+  TaxonGroupProfile,
+  TAXONOMIC_GROUP_PROFILES,
+  DOMESTIC_CANONICAL_NAMES,
+  DISALLOWED_COMMON_KINGDOMS,
+  ANIMAL_INAT_ICONIC_TAXA,
+  GENERAL_GROUP_PRIORITY_ALIASES,
+  normalizeSearchQuery,
+  toTrLower,
+  foldTurkishChars,
+  stripCommonPlurals,
+  formatScientificCandidate,
+  extractParentheticalParts,
+  isScientificBinomialCandidate,
+  lookupCommonSpeciesEntry,
+  lookupRegistryEntryByScientificName,
+  lookupTaxonGroupProfile,
+  resolvePreferredSubgroupIdForQuery,
+  isGeneralGroupAliasQuery,
+  extractSpeciesAndParametersFromRegistry as extractSpeciesAndParameters,
+  extractComparisonSpeciesFromRegistry as extractComparisonSpecies,
+} from './taxonomyRegistry';
+
+export type {
+  DomesticPolicy,
+  AmbiguityBehaviorMode,
+  TaxonRegistrySpeciesEntry,
+  TaxonRegistryAmbiguityRule,
+  CommonSpeciesEntry,
+  SpeciesRule,
+  TaxonGroupMemberSpec,
+  TaxonGroupSubgroupProfile,
+  TaxonGroupProfile,
+};
+
+export {
+  TAXONOMY_SPECIES_REGISTRY,
+  COMMON_TURKISH_SPECIES,
+  BILINGUAL_SPECIES_ENTRIES,
+  SPECIES_RECOGNITION_RULES,
+  TAXONOMIC_GROUP_PROFILES,
+  DOMESTIC_CANONICAL_NAMES,
+  toTrLower,
+  foldTurkishChars,
+  extractSpeciesAndParameters,
+  extractComparisonSpecies,
+};
 
 // In-Memory TTL Önbellek Sistemi (GBIF ve iNaturalist verilerini 15 dakika boyunca saklar)
 interface CacheEntry<T> {
@@ -42,13 +101,28 @@ export function getCached<T>(key: string): T | null {
   return entry.data;
 }
 
+const MAX_CACHE_ENTRIES = 1000;
+
 export function setCached<T>(key: string, data: T, ttlMs = CACHE_TTL_MS): void {
-  // Bellek şişmesini önlemek için en fazla 1000 kayıt tut
-  if (GBIF_CACHE.size > 1000) {
-    const oldestKey = GBIF_CACHE.keys().next().value;
-    if (oldestKey) GBIF_CACHE.delete(oldestKey);
+  const now = Date.now();
+  if (GBIF_CACHE.has(key)) {
+    GBIF_CACHE.delete(key);
   }
-  GBIF_CACHE.set(key, { data, expiresAt: Date.now() + ttlMs });
+  // Bellek şişmesini önlemek için önce süresi dolmuş (TTL geçmiş) kayıtları temizle
+  if (GBIF_CACHE.size >= MAX_CACHE_ENTRIES) {
+    for (const [entryKey, entry] of GBIF_CACHE.entries()) {
+      if (now > entry.expiresAt) {
+        GBIF_CACHE.delete(entryKey);
+      }
+    }
+  }
+  // Kapasite hâlâ aşılıyorsa en eski kayıtları çıkar
+  while (GBIF_CACHE.size >= MAX_CACHE_ENTRIES) {
+    const oldestKey = GBIF_CACHE.keys().next().value;
+    if (oldestKey === undefined) break;
+    GBIF_CACHE.delete(oldestKey);
+  }
+  GBIF_CACHE.set(key, { data, expiresAt: now + ttlMs });
 }
 
 const IN_FLIGHT_REQUESTS = new Map<string, Promise<any>>();
@@ -211,6 +285,8 @@ async function withHostRequestSlot<T>(url: string, task: () => Promise<T>): Prom
  * Paylaşımlı host kuyruğu, zaman aşımı (Timeout) ve sınırlı otomatik yeniden deneme
  * (Retry / HTTP 429 Retry-After paylaşımlı cooldown) mekanizmalı fetch sarmalayıcısı
  */
+const MAX_ACTIVE_429_WAIT_MS = 9000;
+
 export async function fetchWithRetry(
   url: string,
   init?: RequestInit,
@@ -224,6 +300,15 @@ export async function fetchWithRetry(
   const rateLimitMaxAttempts = Math.min(3, Math.max(boundedMaxRetries, 2));
 
   while (true) {
+    // Uzun süreli bir host cooldown arka planda aktifse aktif isteği gereksiz yere bloklama
+    const remainingCooldownMs = getHostCooldownRemainingMs(hostKey);
+    if (remainingCooldownMs > MAX_ACTIVE_429_WAIT_MS) {
+      return new Response(null, {
+        status: 429,
+        statusText: 'Too Many Requests (Host Cooldown Active)',
+      });
+    }
+
     try {
       const response = await withHostRequestSlot(url, async () => {
         const controller = new AbortController();
@@ -245,18 +330,25 @@ export async function fetchWithRetry(
       if (!response.ok && (is429 || is5xx)) {
         const retryAfterMs = is429 ? parseRetryAfterMs(response.headers?.get?.('Retry-After')) : null;
         const jitter = Math.floor(Math.random() * 180);
-        const waitMs = is429
+        const rawWaitMs = is429
           ? (retryAfterMs !== null ? retryAfterMs : Math.min(6000, 1000 * Math.pow(2, attempt) + jitter))
           : 350 * (attempt + 1) + jitter;
 
-        if (is429 && waitMs > 0) {
-          setHostCooldown(hostKey, waitMs);
+        if (is429 && rawWaitMs > 0) {
+          setHostCooldown(hostKey, rawWaitMs);
+        }
+
+        const activeWaitMs = is429 ? Math.min(rawWaitMs, MAX_ACTIVE_429_WAIT_MS) : rawWaitMs;
+
+        // Retry-After aktif üst sınırı aşıyorsa uzun bekleme hostCooldownUntil üzerinden arka planda yönetilir
+        if (is429 && rawWaitMs > MAX_ACTIVE_429_WAIT_MS) {
+          return response;
         }
 
         if (attempt < allowedAttempts) {
           attempt++;
-          if (waitMs > 0) {
-            await new Promise((r) => setTimeout(r, waitMs));
+          if (activeWaitMs > 0) {
+            await new Promise((r) => setTimeout(r, activeWaitMs));
           }
           continue;
         }
@@ -386,1076 +478,8 @@ async function readSafeJsonResponse<T = any>(
 
 export const GBIF_BACKBONE_DATASET_KEY = 'd7dddbf4-2cf0-4f39-9b2a-bb099caae36c';
 
-export interface CommonSpeciesEntry {
-  scientificName: string;
-  turkishName: string;
-  englishName?: string;
-  iucn?: string;
-  category: string;
-  populationNote?: string;
-  alternatives?: Array<{ scientificName: string; turkishName: string }>;
-}
+// Taksonomi sözlükleri, doğal dil çıkarımı ve grup profilleri ./taxonomyRegistry üzerinden sağlanır.
 
-// Yaygın Türkçe canlı isimleri ve bilimsel ad eşleşmeleri (geriye dönük uyumlu)
-export const COMMON_TURKISH_SPECIES: Record<string, { scientificName: string; turkishName: string; iucn: string; category: string }> = {
-  'bozayı': { scientificName: 'Ursus arctos', turkishName: 'Bozayı', iucn: 'LC', category: 'Memeliler' },
-  'boz ayı': { scientificName: 'Ursus arctos', turkishName: 'Bozayı', iucn: 'LC', category: 'Memeliler' },
-  'ayı': { scientificName: 'Ursus arctos', turkishName: 'Bozayı', iucn: 'LC', category: 'Memeliler' },
-  'vaşak': { scientificName: 'Lynx lynx', turkishName: 'Bayağı Vaşak', iucn: 'LC', category: 'Memeliler' },
-  'bayağı vaşak': { scientificName: 'Lynx lynx', turkishName: 'Bayağı Vaşak', iucn: 'LC', category: 'Memeliler' },
-  'kurt': { scientificName: 'Canis lupus', turkishName: 'Bozkurt', iucn: 'LC', category: 'Memeliler' },
-  'bozkurt': { scientificName: 'Canis lupus', turkishName: 'Bozkurt', iucn: 'LC', category: 'Memeliler' },
-  'yaban kedisi': { scientificName: 'Felis silvestris', turkishName: 'Yaban Kedisi', iucn: 'LC', category: 'Memeliler' },
-  'akdeniz foku': { scientificName: 'Monachus monachus', turkishName: 'Akdeniz Foku', iucn: 'EN', category: 'Deniz Canlıları' },
-  'deniz foku': { scientificName: 'Monachus monachus', turkishName: 'Akdeniz Foku', iucn: 'EN', category: 'Deniz Canlıları' },
-  'fok': { scientificName: 'Monachus monachus', turkishName: 'Akdeniz Foku', iucn: 'EN', category: 'Deniz Canlıları' },
-  'çizgili sırtlan': { scientificName: 'Hyaena hyaena', turkishName: 'Çizgili Sırtlan', iucn: 'NT', category: 'Memeliler' },
-  'sırtlan': { scientificName: 'Hyaena hyaena', turkishName: 'Çizgili Sırtlan', iucn: 'NT', category: 'Memeliler' },
-  'caretta caretta': { scientificName: 'Caretta caretta', turkishName: 'İribaş Deniz Kaplumbağası', iucn: 'VU', category: 'Sürüngenler' },
-  'caretta': { scientificName: 'Caretta caretta', turkishName: 'İribaş Deniz Kaplumbağası', iucn: 'VU', category: 'Sürüngenler' },
-  'deniz kaplumbağası': { scientificName: 'Caretta caretta', turkishName: 'İribaş Deniz Kaplumbağası', iucn: 'VU', category: 'Sürüngenler' },
-  'iribaş deniz kaplumbağası': { scientificName: 'Caretta caretta', turkishName: 'İribaş Deniz Kaplumbağası', iucn: 'VU', category: 'Sürüngenler' },
-  'yeşil deniz kaplumbağası': { scientificName: 'Chelonia mydas', turkishName: 'Yeşil Deniz Kaplumbağası', iucn: 'EN', category: 'Sürüngenler' },
-  'kelaynak': { scientificName: 'Geronticus eremita', turkishName: 'Kelaynak', iucn: 'EN', category: 'Kuşlar' },
-  'kaya kartalı': { scientificName: 'Aquila chrysaetos', turkishName: 'Kaya Kartalı', iucn: 'LC', category: 'Kuşlar' },
-  'kartal': { scientificName: 'Aquila chrysaetos', turkishName: 'Kaya Kartalı', iucn: 'LC', category: 'Kuşlar' },
-  'şah kartal': { scientificName: 'Aquila heliaca', turkishName: 'Şah Kartal', iucn: 'VU', category: 'Kuşlar' },
-  'toy': { scientificName: 'Otis tarda', turkishName: 'Toy Kuşu', iucn: 'VU', category: 'Kuşlar' },
-  'toy kuşu': { scientificName: 'Otis tarda', turkishName: 'Toy Kuşu', iucn: 'VU', category: 'Kuşlar' },
-  'kafkas engereği': { scientificName: 'Vipera kaznakovi', turkishName: 'Kafkas Burunlu Engereği', iucn: 'EN', category: 'Sürüngenler' },
-  'toros kurbağası': { scientificName: 'Rana holtzi', turkishName: 'Toros Kurbağası', iucn: 'CR', category: 'Amfibiler' },
-  'kafkas semenderi': { scientificName: 'Mertensiella caucasica', turkishName: 'Kafkas Semenderi', iucn: 'VU', category: 'Amfibiler' },
-  'şişeburunlu yunus': { scientificName: 'Tursiops truncatus', turkishName: 'Afalina (Şişeburunlu Yunus)', iucn: 'LC', category: 'Deniz Canlıları' },
-  'afalina': { scientificName: 'Tursiops truncatus', turkishName: 'Afalina (Şişeburunlu Yunus)', iucn: 'LC', category: 'Deniz Canlıları' },
-  'yunus': { scientificName: 'Tursiops truncatus', turkishName: 'Afalina (Şişeburunlu Yunus)', iucn: 'LC', category: 'Deniz Canlıları' },
-  'aslan': { scientificName: 'Panthera leo', turkishName: 'Aslan', iucn: 'VU', category: 'Memeliler' },
-  'leopar': { scientificName: 'Panthera pardus', turkishName: 'Anadolu Leoparı', iucn: 'VU', category: 'Memeliler' },
-  'anadolu leoparı': { scientificName: 'Panthera pardus', turkishName: 'Anadolu Leoparı', iucn: 'VU', category: 'Memeliler' },
-  'anadolu parsı': { scientificName: 'Panthera pardus', turkishName: 'Anadolu Leoparı', iucn: 'VU', category: 'Memeliler' },
-  'kaplan': { scientificName: 'Panthera tigris', turkishName: 'Kaplan', iucn: 'EN', category: 'Memeliler' },
-  'tilki': { scientificName: 'Vulpes vulpes', turkishName: 'Kızıl Tilki', iucn: 'LC', category: 'Memeliler' },
-  'kızıl tilki': { scientificName: 'Vulpes vulpes', turkishName: 'Kızıl Tilki', iucn: 'LC', category: 'Memeliler' },
-  'geyik': { scientificName: 'Cervus elaphus', turkishName: 'Kızıl Geyik', iucn: 'LC', category: 'Memeliler' },
-  'kızıl geyik': { scientificName: 'Cervus elaphus', turkishName: 'Kızıl Geyik', iucn: 'LC', category: 'Memeliler' },
-  'karaca': { scientificName: 'Capreolus capreolus', turkishName: 'Karaca', iucn: 'LC', category: 'Memeliler' },
-  'alageyik': { scientificName: 'Dama dama', turkishName: 'Alageyik', iucn: 'LC', category: 'Memeliler' },
-  'su samuru': { scientificName: 'Lutra lutra', turkishName: 'Avrasya Su Samuru', iucn: 'NT', category: 'Memeliler' },
-  'samur': { scientificName: 'Lutra lutra', turkishName: 'Avrasya Su Samuru', iucn: 'NT', category: 'Memeliler' },
-  'sincap': { scientificName: 'Sciurus vulgaris', turkishName: 'Kızıl Sincap', iucn: 'LC', category: 'Memeliler' },
-  'kızıl sincap': { scientificName: 'Sciurus vulgaris', turkishName: 'Kızıl Sincap', iucn: 'LC', category: 'Memeliler' },
-  'flamingo': { scientificName: 'Phoenicopterus roseus', turkishName: 'Büyük Flamingo', iucn: 'LC', category: 'Kuşlar' },
-  'büyük flamingo': { scientificName: 'Phoenicopterus roseus', turkishName: 'Büyük Flamingo', iucn: 'LC', category: 'Kuşlar' },
-  'panda': { scientificName: 'Ailuropoda melanoleuca', turkishName: 'Dev Panda', iucn: 'VU', category: 'Memeliler' },
-  'dev panda': { scientificName: 'Ailuropoda melanoleuca', turkishName: 'Dev Panda', iucn: 'VU', category: 'Memeliler' },
-  'kızıl panda': { scientificName: 'Ailurus fulgens', turkishName: 'Kızıl Panda', iucn: 'EN', category: 'Memeliler' },
-  'kirpi': { scientificName: 'Erinaceus concolor', turkishName: 'Doğu Avrupa Kirpisi', iucn: 'LC', category: 'Memeliler' },
-  'leylek': { scientificName: 'Ciconia ciconia', turkishName: 'Ak Leylek', iucn: 'LC', category: 'Kuşlar' },
-  'çita': { scientificName: 'Acinonyx jubatus', turkishName: 'Çita', iucn: 'VU', category: 'Memeliler' },
-  'jaguar': { scientificName: 'Panthera onca', turkishName: 'Jaguar', iucn: 'NT', category: 'Memeliler' },
-  'puma': { scientificName: 'Puma concolor', turkishName: 'Puma', iucn: 'LC', category: 'Memeliler' },
-  'kar leoparı': { scientificName: 'Panthera uncia', turkishName: 'Kar Leoparı', iucn: 'VU', category: 'Memeliler' },
-  'kutup ayısı': { scientificName: 'Ursus maritimus', turkishName: 'Kutup Ayısı', iucn: 'VU', category: 'Memeliler' },
-  'kutup tilkisi': { scientificName: 'Vulpes lagopus', turkishName: 'Kutup Tilkisi', iucn: 'LC', category: 'Memeliler' },
-  'zürafa': { scientificName: 'Giraffa camelopardalis', turkishName: 'Zürafa', iucn: 'VU', category: 'Memeliler' },
-  'fil': { scientificName: 'Loxodonta africana', turkishName: 'Afrika Savan Fili', iucn: 'EN', category: 'Memeliler' },
-  'asya fili': { scientificName: 'Elephas maximus', turkishName: 'Asya Fili', iucn: 'EN', category: 'Memeliler' },
-  'afrika fili': { scientificName: 'Loxodonta africana', turkishName: 'Afrika Savan Fili', iucn: 'EN', category: 'Memeliler' },
-  'koala': { scientificName: 'Phascolarctos cinereus', turkishName: 'Koala', iucn: 'VU', category: 'Memeliler' },
-  'penguen': { scientificName: 'Spheniscus demersus', turkishName: 'Afrika Pengueni', iucn: 'EN', category: 'Kuşlar' },
-  'balina': { scientificName: 'Megaptera novaeangliae', turkishName: 'Kambur Balina', iucn: 'LC', category: 'Deniz Canlıları' },
-  'kambur balina': { scientificName: 'Megaptera novaeangliae', turkishName: 'Kambur Balina', iucn: 'LC', category: 'Deniz Canlıları' },
-  'katil balina': { scientificName: 'Orcinus orca', turkishName: 'Katil Balina (Orka)', iucn: 'DD', category: 'Deniz Canlıları' },
-  'orka': { scientificName: 'Orcinus orca', turkishName: 'Katil Balina (Orka)', iucn: 'DD', category: 'Deniz Canlıları' },
-  'kunduz': { scientificName: 'Castor fiber', turkishName: 'Avrasya Kunduzu', iucn: 'LC', category: 'Memeliler' },
-  'porsuk': { scientificName: 'Meles meles', turkishName: 'Porsuk', iucn: 'LC', category: 'Memeliler' },
-  'yaban domuzu': { scientificName: 'Sus scrofa', turkishName: 'Yaban Domuzu', iucn: 'LC', category: 'Memeliler' },
-  'dağ keçisi': { scientificName: 'Capra aegagrus', turkishName: 'Yaban Keçisi', iucn: 'NT', category: 'Memeliler' },
-  'yaban keçisi': { scientificName: 'Capra aegagrus', turkishName: 'Yaban Keçisi', iucn: 'NT', category: 'Memeliler' },
-  'ceylan': { scientificName: 'Gazella subgutturosa', turkishName: 'Ceylan', iucn: 'VU', category: 'Memeliler' },
-  'pelikan': { scientificName: 'Pelecanus onocrotalus', turkishName: 'Ak Pelikan', iucn: 'LC', category: 'Kuşlar' },
-  'turna': { scientificName: 'Grus grus', turkishName: 'Bayağı Turna', iucn: 'LC', category: 'Kuşlar' },
-  'akbaba': { scientificName: 'Gyps fulvus', turkishName: 'Kızıl Akbaba', iucn: 'LC', category: 'Kuşlar' },
-  'gökdoğan': { scientificName: 'Falco peregrinus', turkishName: 'Gökdoğan', iucn: 'LC', category: 'Kuşlar' },
-  'şahin': { scientificName: 'Buteo buteo', turkishName: 'Bayağı Şahin', iucn: 'LC', category: 'Kuşlar' },
-  'baykuş': { scientificName: 'Bubo bubo', turkishName: 'Bayağı Puhu', iucn: 'LC', category: 'Kuşlar' },
-  'köpekbalığı': { scientificName: 'Carcharodon carcharias', turkishName: 'Büyük Beyaz Köpekbalığı', iucn: 'VU', category: 'Deniz Canlıları' },
-  'ahtapot': { scientificName: 'Octopus vulgaris', turkishName: 'Bayağı Ahtapot', iucn: 'LC', category: 'Deniz Canlıları' },
-  'bal arısı': { scientificName: 'Apis mellifera', turkishName: 'Batı Bal Arısı', iucn: 'DD', category: 'Böcekler' },
-};
-
-// İngilizce ve ek çok dilli yaygın tür eşleşmeleri + çoklu tür belirsizlik adayları
-const BILINGUAL_SPECIES_ENTRIES: Array<{
-  aliases: string[];
-  entry: CommonSpeciesEntry;
-}> = [
-  {
-    aliases: ['aslan', 'lion', 'african lion'],
-    entry: { scientificName: 'Panthera leo', turkishName: 'Aslan', englishName: 'Lion', iucn: 'VU', category: 'Memeliler' },
-  },
-  {
-    aliases: ['kaplan', 'tiger'],
-    entry: { scientificName: 'Panthera tigris', turkishName: 'Kaplan', englishName: 'Tiger', iucn: 'EN', category: 'Memeliler' },
-  },
-  {
-    aliases: ['tilki', 'kızıl tilki', 'fox', 'red fox'],
-    entry: {
-      scientificName: 'Vulpes vulpes',
-      turkishName: 'Kızıl Tilki',
-      englishName: 'Red Fox',
-      iucn: 'LC',
-      category: 'Memeliler',
-      alternatives: [
-        { scientificName: 'Vulpes lagopus', turkishName: 'Kutup Tilkisi' },
-        { scientificName: 'Vulpes cana', turkishName: 'Afgan Tilkisi' },
-      ],
-    },
-  },
-  {
-    aliases: ['geyik', 'kızıl geyik', 'deer', 'red deer'],
-    entry: {
-      scientificName: 'Cervus elaphus',
-      turkishName: 'Kızıl Geyik',
-      englishName: 'Red Deer',
-      iucn: 'LC',
-      category: 'Memeliler',
-      alternatives: [
-        { scientificName: 'Dama dama', turkishName: 'Alageyik' },
-        { scientificName: 'Capreolus capreolus', turkishName: 'Karaca' },
-      ],
-    },
-  },
-  {
-    aliases: ['kartal', 'kaya kartalı', 'eagle', 'golden eagle'],
-    entry: {
-      scientificName: 'Aquila chrysaetos',
-      turkishName: 'Kaya Kartalı',
-      englishName: 'Golden Eagle',
-      iucn: 'LC',
-      category: 'Kuşlar',
-      alternatives: [
-        { scientificName: 'Aquila heliaca', turkishName: 'Şah Kartal' },
-        { scientificName: 'Haliaeetus albicilla', turkishName: 'Ak Kuyruklu Kartal' },
-        { scientificName: 'Circaetus gallicus', turkishName: 'Yılan Kartalı' },
-      ],
-    },
-  },
-  {
-    aliases: ['şah kartal', 'imperial eagle', 'eastern imperial eagle'],
-    entry: { scientificName: 'Aquila heliaca', turkishName: 'Şah Kartal', englishName: 'Eastern Imperial Eagle', iucn: 'VU', category: 'Kuşlar' },
-  },
-  {
-    aliases: ['kel kartal', 'bald eagle'],
-    entry: { scientificName: 'Haliaeetus leucocephalus', turkishName: 'Kel Kartal', englishName: 'Bald Eagle', iucn: 'LC', category: 'Kuşlar' },
-  },
-  {
-    aliases: ['su samuru', 'samur', 'otter', 'eurasian otter', 'river otter'],
-    entry: { scientificName: 'Lutra lutra', turkishName: 'Avrasya Su Samuru', englishName: 'Eurasian Otter', iucn: 'NT', category: 'Memeliler' },
-  },
-  {
-    aliases: ['deniz samuru', 'sea otter'],
-    entry: { scientificName: 'Enhydra lutris', turkishName: 'Deniz Samuru', englishName: 'Sea Otter', iucn: 'EN', category: 'Deniz Canlıları' },
-  },
-  {
-    aliases: ['sincap', 'kızıl sincap', 'squirrel', 'red squirrel', 'eurasian red squirrel'],
-    entry: {
-      scientificName: 'Sciurus vulgaris',
-      turkishName: 'Kızıl Sincap',
-      englishName: 'Eurasian Red Squirrel',
-      iucn: 'LC',
-      category: 'Memeliler',
-      alternatives: [
-        { scientificName: 'Sciurus anomalus', turkishName: 'Anadolu Sincabı' },
-        { scientificName: 'Sciurus carolinensis', turkishName: 'Boz Sincap' },
-      ],
-    },
-  },
-  {
-    aliases: ['bozayı', 'boz ayı', 'ayı', 'bear', 'brown bear', 'grizzly bear'],
-    entry: {
-      scientificName: 'Ursus arctos',
-      turkishName: 'Bozayı',
-      englishName: 'Brown Bear',
-      iucn: 'LC',
-      category: 'Memeliler',
-      alternatives: [
-        { scientificName: 'Ursus americanus', turkishName: 'Amerikan Kara Ayısı' },
-        { scientificName: 'Ursus maritimus', turkishName: 'Kutup Ayısı' },
-      ],
-    },
-  },
-  {
-    aliases: ['kurt', 'bozkurt', 'wolf', 'gray wolf', 'grey wolf'],
-    entry: { scientificName: 'Canis lupus', turkishName: 'Bozkurt', englishName: 'Gray Wolf', iucn: 'LC', category: 'Memeliler' },
-  },
-  {
-    aliases: ['vaşak', 'bayağı vaşak', 'lynx', 'eurasian lynx'],
-    entry: {
-      scientificName: 'Lynx lynx',
-      turkishName: 'Bayağı Vaşak',
-      englishName: 'Eurasian Lynx',
-      iucn: 'LC',
-      category: 'Memeliler',
-      alternatives: [
-        { scientificName: 'Lynx rufus', turkishName: 'Kızıl Vaşak' },
-        { scientificName: 'Caracal caracal', turkishName: 'Karakulak' },
-      ],
-    },
-  },
-  {
-    aliases: ['flamingo', 'büyük flamingo', 'greater flamingo'],
-    entry: {
-      scientificName: 'Phoenicopterus roseus',
-      turkishName: 'Büyük Flamingo',
-      englishName: 'Greater Flamingo',
-      iucn: 'LC',
-      category: 'Kuşlar',
-      alternatives: [
-        { scientificName: 'Phoenicopterus ruber', turkishName: 'Karayip Flamingosu' },
-        { scientificName: 'Phoeniconaias minor', turkishName: 'Küçük Flamingo' },
-      ],
-    },
-  },
-  {
-    aliases: ['panda', 'dev panda', 'giant panda'],
-    entry: {
-      scientificName: 'Ailuropoda melanoleuca',
-      turkishName: 'Dev Panda',
-      englishName: 'Giant Panda',
-      iucn: 'VU',
-      category: 'Memeliler',
-      alternatives: [
-        { scientificName: 'Ailurus fulgens', turkishName: 'Kızıl Panda' },
-      ],
-    },
-  },
-  {
-    aliases: ['kızıl panda', 'red panda'],
-    entry: { scientificName: 'Ailurus fulgens', turkishName: 'Kızıl Panda', englishName: 'Red Panda', iucn: 'EN', category: 'Memeliler' },
-  },
-  {
-    aliases: ['caretta caretta', 'caretta', 'deniz kaplumbağası', 'iribaş deniz kaplumbağası', 'sea turtle', 'loggerhead', 'loggerhead sea turtle'],
-    entry: {
-      scientificName: 'Caretta caretta',
-      turkishName: 'İribaş Deniz Kaplumbağası',
-      englishName: 'Loggerhead Sea Turtle',
-      iucn: 'VU',
-      category: 'Sürüngenler',
-      alternatives: [
-        { scientificName: 'Chelonia mydas', turkishName: 'Yeşil Deniz Kaplumbağası' },
-      ],
-    },
-  },
-  {
-    aliases: ['yeşil deniz kaplumbağası', 'green sea turtle'],
-    entry: { scientificName: 'Chelonia mydas', turkishName: 'Yeşil Deniz Kaplumbağası', englishName: 'Green Sea Turtle', iucn: 'EN', category: 'Sürüngenler' },
-  },
-  {
-    aliases: ['akdeniz foku', 'deniz foku', 'fok', 'monk seal', 'mediterranean monk seal'],
-    entry: { scientificName: 'Monachus monachus', turkishName: 'Akdeniz Foku', englishName: 'Mediterranean Monk Seal', iucn: 'EN', category: 'Deniz Canlıları' },
-  },
-  {
-    aliases: ['kelaynak', 'bald ibis', 'northern bald ibis'],
-    entry: { scientificName: 'Geronticus eremita', turkishName: 'Kelaynak', englishName: 'Northern Bald Ibis', iucn: 'EN', category: 'Kuşlar' },
-  },
-  {
-    aliases: ['çizgili sırtlan', 'sırtlan', 'hyena', 'striped hyena'],
-    entry: { scientificName: 'Hyaena hyaena', turkishName: 'Çizgili Sırtlan', englishName: 'Striped Hyena', iucn: 'NT', category: 'Memeliler' },
-  },
-  {
-    aliases: ['yaban kedisi', 'wildcat', 'european wildcat'],
-    entry: { scientificName: 'Felis silvestris', turkishName: 'Yaban Kedisi', englishName: 'European Wildcat', iucn: 'LC', category: 'Memeliler' },
-  },
-  {
-    aliases: ['leopar', 'pars', 'anadolu leoparı', 'anadolu parsı', 'leopard'],
-    entry: { scientificName: 'Panthera pardus', turkishName: 'Anadolu Leoparı', englishName: 'Leopard', iucn: 'VU', category: 'Memeliler' },
-  },
-  {
-    aliases: ['kar leoparı', 'snow leopard'],
-    entry: { scientificName: 'Panthera uncia', turkishName: 'Kar Leoparı', englishName: 'Snow Leopard', iucn: 'VU', category: 'Memeliler' },
-  },
-  {
-    aliases: ['çita', 'cheetah'],
-    entry: { scientificName: 'Acinonyx jubatus', turkishName: 'Çita', englishName: 'Cheetah', iucn: 'VU', category: 'Memeliler' },
-  },
-  {
-    aliases: ['jaguar'],
-    entry: { scientificName: 'Panthera onca', turkishName: 'Jaguar', englishName: 'Jaguar', iucn: 'NT', category: 'Memeliler' },
-  },
-  {
-    aliases: ['puma', 'cougar', 'mountain lion'],
-    entry: { scientificName: 'Puma concolor', turkishName: 'Puma', englishName: 'Cougar', iucn: 'LC', category: 'Memeliler' },
-  },
-  {
-    aliases: ['kutup ayısı', 'polar bear'],
-    entry: { scientificName: 'Ursus maritimus', turkishName: 'Kutup Ayısı', englishName: 'Polar Bear', iucn: 'VU', category: 'Memeliler' },
-  },
-  {
-    aliases: ['kutup tilkisi', 'arctic fox'],
-    entry: { scientificName: 'Vulpes lagopus', turkishName: 'Kutup Tilkisi', englishName: 'Arctic Fox', iucn: 'LC', category: 'Memeliler' },
-  },
-  {
-    aliases: ['karaca', 'roe deer'],
-    entry: { scientificName: 'Capreolus capreolus', turkishName: 'Karaca', englishName: 'European Roe Deer', iucn: 'LC', category: 'Memeliler' },
-  },
-  {
-    aliases: ['alageyik', 'fallow deer'],
-    entry: { scientificName: 'Dama dama', turkishName: 'Alageyik', englishName: 'Fallow Deer', iucn: 'LC', category: 'Memeliler' },
-  },
-  {
-    aliases: ['kirpi', 'hedgehog'],
-    entry: { scientificName: 'Erinaceus concolor', turkishName: 'Doğu Avrupa Kirpisi', englishName: 'Southern White-breasted Hedgehog', iucn: 'LC', category: 'Memeliler' },
-  },
-  {
-    aliases: ['leylek', 'white stork', 'stork'],
-    entry: { scientificName: 'Ciconia ciconia', turkishName: 'Ak Leylek', englishName: 'White Stork', iucn: 'LC', category: 'Kuşlar' },
-  },
-  {
-    aliases: ['toy', 'toy kuşu', 'great bustard'],
-    entry: { scientificName: 'Otis tarda', turkishName: 'Toy Kuşu', englishName: 'Great Bustard', iucn: 'VU', category: 'Kuşlar' },
-  },
-  {
-    aliases: ['toros kurbağası'],
-    entry: { scientificName: 'Rana holtzi', turkishName: 'Toros Kurbağası', iucn: 'CR', category: 'Amfibiler' },
-  },
-  {
-    aliases: ['kafkas semenderi'],
-    entry: { scientificName: 'Mertensiella caucasica', turkishName: 'Kafkas Semenderi', iucn: 'VU', category: 'Amfibiler' },
-  },
-  {
-    aliases: ['kafkas engereği'],
-    entry: { scientificName: 'Vipera kaznakovi', turkishName: 'Kafkas Burunlu Engereği', iucn: 'EN', category: 'Sürüngenler' },
-  },
-  {
-    aliases: ['yunus', 'afalina', 'şişeburunlu yunus', 'dolphin', 'bottlenose dolphin'],
-    entry: {
-      scientificName: 'Tursiops truncatus',
-      turkishName: 'Afalina (Şişeburunlu Yunus)',
-      englishName: 'Common Bottlenose Dolphin',
-      iucn: 'LC',
-      category: 'Deniz Canlıları',
-      alternatives: [{ scientificName: 'Delphinus delphis', turkishName: 'Tırtak (Bayağı Yunus)' }],
-    },
-  },
-  {
-    aliases: ['balina', 'kambur balina', 'whale', 'humpback whale'],
-    entry: {
-      scientificName: 'Megaptera novaeangliae',
-      turkishName: 'Kambur Balina',
-      englishName: 'Humpback Whale',
-      iucn: 'LC',
-      category: 'Deniz Canlıları',
-      alternatives: [
-        { scientificName: 'Balaenoptera physalus', turkishName: 'Oluklu Balina' },
-        { scientificName: 'Orcinus orca', turkishName: 'Katil Balina' },
-      ],
-    },
-  },
-  {
-    aliases: ['katil balina', 'orka', 'orca', 'killer whale'],
-    entry: { scientificName: 'Orcinus orca', turkishName: 'Katil Balina (Orka)', englishName: 'Killer Whale', iucn: 'DD', category: 'Deniz Canlıları' },
-  },
-  {
-    aliases: ['zürafa', 'giraffe'],
-    entry: { scientificName: 'Giraffa camelopardalis', turkishName: 'Zürafa', englishName: 'Giraffe', iucn: 'VU', category: 'Memeliler' },
-  },
-  {
-    aliases: ['fil', 'afrika fili', 'elephant', 'african elephant'],
-    entry: {
-      scientificName: 'Loxodonta africana',
-      turkishName: 'Afrika Savan Fili',
-      englishName: 'African Bush Elephant',
-      iucn: 'EN',
-      category: 'Memeliler',
-      alternatives: [{ scientificName: 'Elephas maximus', turkishName: 'Asya Fili' }],
-    },
-  },
-  {
-    aliases: ['asya fili', 'asian elephant'],
-    entry: { scientificName: 'Elephas maximus', turkishName: 'Asya Fili', englishName: 'Asian Elephant', iucn: 'EN', category: 'Memeliler' },
-  },
-  {
-    aliases: ['koala'],
-    entry: { scientificName: 'Phascolarctos cinereus', turkishName: 'Koala', englishName: 'Koala', iucn: 'VU', category: 'Memeliler' },
-  },
-  {
-    aliases: ['penguen', 'penguin'],
-    entry: {
-      scientificName: 'Spheniscus demersus',
-      turkishName: 'Afrika Pengueni',
-      englishName: 'African Penguin',
-      iucn: 'EN',
-      category: 'Kuşlar',
-      alternatives: [
-        { scientificName: 'Aptenodytes forsteri', turkishName: 'İmparator Penguen' },
-        { scientificName: 'Spheniscus magellanicus', turkishName: 'Macellan Pengueni' },
-      ],
-    },
-  },
-  {
-    aliases: ['kanguru', 'kangaroo'],
-    entry: { scientificName: 'Osphranter rufus', turkishName: 'Kızıl Kanguru', englishName: 'Red Kangaroo', iucn: 'LC', category: 'Memeliler' },
-  },
-  {
-    aliases: ['gergedan', 'rhinoceros', 'rhino'],
-    entry: { scientificName: 'Diceros bicornis', turkishName: 'Siyah Gergedan', englishName: 'Black Rhinoceros', iucn: 'CR', category: 'Memeliler' },
-  },
-  {
-    aliases: ['su aygırı', 'hippopotamus', 'hippo'],
-    entry: { scientificName: 'Hippopotamus amphibius', turkishName: 'Su Aygırı', englishName: 'Hippopotamus', iucn: 'VU', category: 'Memeliler' },
-  },
-  {
-    aliases: ['ova zebrası', 'bayağı zebra', 'plains zebra', 'common zebra'],
-    entry: { scientificName: 'Equus quagga', turkishName: 'Ova Zebrası', englishName: 'Plains Zebra', iucn: 'NT', category: 'Memeliler' },
-  },
-  {
-    aliases: ['dağ zebrası', 'mountain zebra'],
-    entry: { scientificName: 'Equus zebra', turkishName: 'Dağ Zebrası', englishName: 'Mountain Zebra', iucn: 'VU', category: 'Memeliler' },
-  },
-  {
-    aliases: ['grevy zebrası', "grévy's zebra", "grevy's zebra", 'imperial zebra'],
-    entry: { scientificName: 'Equus grevyi', turkishName: 'Grevy Zebrası', englishName: "Grévy's Zebra", iucn: 'EN', category: 'Memeliler' },
-  },
-  {
-    aliases: ['goril', 'gorilla'],
-    entry: { scientificName: 'Gorilla gorilla', turkishName: 'Batı Gorili', englishName: 'Western Gorilla', iucn: 'CR', category: 'Memeliler' },
-  },
-  {
-    aliases: ['şempanze', 'chimpanzee', 'chimp'],
-    entry: { scientificName: 'Pan troglodytes', turkishName: 'Şempanze', englishName: 'Chimpanzee', iucn: 'EN', category: 'Memeliler' },
-  },
-  {
-    aliases: ['orangutan'],
-    entry: { scientificName: 'Pongo pygmaeus', turkishName: 'Borneo Orangutanı', englishName: 'Bornean Orangutan', iucn: 'CR', category: 'Memeliler' },
-  },
-  {
-    aliases: ['kunduz', 'beaver'],
-    entry: { scientificName: 'Castor fiber', turkishName: 'Avrasya Kunduzu', englishName: 'Eurasian Beaver', iucn: 'LC', category: 'Memeliler' },
-  },
-  {
-    aliases: ['porsuk', 'badger', 'european badger'],
-    entry: { scientificName: 'Meles meles', turkishName: 'Porsuk', englishName: 'European Badger', iucn: 'LC', category: 'Memeliler' },
-  },
-  {
-    aliases: ['yaban domuzu', 'wild boar', 'boar'],
-    entry: { scientificName: 'Sus scrofa', turkishName: 'Yaban Domuzu', englishName: 'Wild Boar', iucn: 'LC', category: 'Memeliler' },
-  },
-  {
-    aliases: ['dağ keçisi', 'yaban keçisi', 'wild goat', 'ibex'],
-    entry: { scientificName: 'Capra aegagrus', turkishName: 'Yaban Keçisi', englishName: 'Wild Goat', iucn: 'NT', category: 'Memeliler' },
-  },
-  {
-    aliases: ['ceylan', 'gazelle'],
-    entry: { scientificName: 'Gazella subgutturosa', turkishName: 'Ceylan', englishName: 'Goitered Gazelle', iucn: 'VU', category: 'Memeliler' },
-  },
-  {
-    aliases: ['pelikan', 'pelican'],
-    entry: { scientificName: 'Pelecanus onocrotalus', turkishName: 'Ak Pelikan', englishName: 'Great White Pelican', iucn: 'LC', category: 'Kuşlar' },
-  },
-  {
-    aliases: ['turna', 'crane'],
-    entry: { scientificName: 'Grus grus', turkishName: 'Bayağı Turna', englishName: 'Common Crane', iucn: 'LC', category: 'Kuşlar' },
-  },
-  {
-    aliases: ['akbaba', 'vulture'],
-    entry: { scientificName: 'Gyps fulvus', turkishName: 'Kızıl Akbaba', englishName: 'Griffon Vulture', iucn: 'LC', category: 'Kuşlar' },
-  },
-  {
-    aliases: ['gökdoğan', 'peregrine falcon', 'falcon'],
-    entry: { scientificName: 'Falco peregrinus', turkishName: 'Gökdoğan', englishName: 'Peregrine Falcon', iucn: 'LC', category: 'Kuşlar' },
-  },
-  {
-    aliases: ['şahin', 'buzzard'],
-    entry: { scientificName: 'Buteo buteo', turkishName: 'Bayağı Şahin', englishName: 'Common Buzzard', iucn: 'LC', category: 'Kuşlar' },
-  },
-  {
-    aliases: ['baykuş', 'owl'],
-    entry: { scientificName: 'Bubo bubo', turkishName: 'Bayağı Puhu', englishName: 'Eurasian Eagle-Owl', iucn: 'LC', category: 'Kuşlar' },
-  },
-  {
-    aliases: ['köpekbalığı', 'büyük beyaz köpekbalığı', 'shark', 'great white shark'],
-    entry: { scientificName: 'Carcharodon carcharias', turkishName: 'Büyük Beyaz Köpekbalığı', englishName: 'Great White Shark', iucn: 'VU', category: 'Deniz Canlıları' },
-  },
-  {
-    aliases: ['ahtapot', 'octopus'],
-    entry: { scientificName: 'Octopus vulgaris', turkishName: 'Bayağı Ahtapot', englishName: 'Common Octopus', iucn: 'LC', category: 'Deniz Canlıları' },
-  },
-  {
-    aliases: ['bal arısı', 'honey bee', 'honeybee'],
-    entry: { scientificName: 'Apis mellifera', turkishName: 'Batı Bal Arısı', englishName: 'Western Honey Bee', iucn: 'DD', category: 'Böcekler' },
-  },
-  {
-    aliases: ['tavşan', 'yabani tavşan', 'hare', 'european hare'],
-    entry: { scientificName: 'Lepus europaeus', turkishName: 'Bayağı Yabani Tavşan', englishName: 'European Hare', iucn: 'LC', category: 'Memeliler' },
-  },
-  {
-    aliases: ['at', 'evcil at', 'horse', 'domestic horse'],
-    entry: { scientificName: 'Equus caballus', turkishName: 'At', englishName: 'Domestic Horse', category: 'Memeliler' },
-  },
-  {
-    aliases: ['eşek', 'evcil eşek', 'donkey'],
-    entry: {
-      scientificName: 'Equus asinus',
-      turkishName: 'Eşek',
-      englishName: 'Donkey',
-      category: 'Memeliler',
-      alternatives: [
-        { scientificName: 'Equus africanus', turkishName: 'Afrika Yaban Eşeği' },
-      ],
-    },
-  },
-  {
-    aliases: ['tibet atı', 'tibetan horse', 'tibetan pony', 'riwoche horse'],
-    entry: {
-      scientificName: 'Equus caballus',
-      turkishName: 'At (Tibet Atı Popülasyonu / Irkı)',
-      englishName: 'Domestic Horse (Tibetan Horse Breed)',
-      category: 'Memeliler',
-      populationNote:
-        'Not: "Tibet atı" ayrı bir biyolojik tür değildir; evcil at (Equus caballus) türüne ait yerel bir at ırkı veya popülasyonudur. Yabani tür olan Tibet yaban eşeği / Kiang (Equus kiang) ile karıştırılmamalıdır.',
-    },
-  },
-  {
-    aliases: ['tibet yaban eşeği', 'kiang', 'tibetan wild ass'],
-    entry: {
-      scientificName: 'Equus kiang',
-      turkishName: 'Tibet Yaban Eşeği (Kiang)',
-      englishName: 'Kiang (Tibetan Wild Ass)',
-      category: 'Memeliler',
-    },
-  },
-];
-
-function normalizeSearchQuery(raw: string): string {
-  return (raw || '')
-    .normalize('NFC')
-    .replace(/[\u2018\u2019\u201A\u201B\u2032\u2035']/g, "'")
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
-function toTrLower(text: string): string {
-  return normalizeSearchQuery(text).toLocaleLowerCase('tr-TR');
-}
-
-function foldTurkishChars(text: string): string {
-  return toTrLower(text)
-    .replace(/i\u0307/g, 'i')
-    .replace(/ç/g, 'c')
-    .replace(/ğ/g, 'g')
-    .replace(/ı/g, 'i')
-    .replace(/ö/g, 'o')
-    .replace(/ş/g, 's')
-    .replace(/ü/g, 'u')
-    .replace(/â/g, 'a')
-    .replace(/î/g, 'i')
-    .replace(/û/g, 'u');
-}
-
-function stripCommonPlurals(lower: string): string[] {
-  const candidates = [lower];
-  if (lower.length >= 5 && (lower.endsWith('lar') || lower.endsWith('ler'))) {
-    candidates.push(lower.slice(0, -3));
-  }
-  if (lower.length > 4 && lower.endsWith('s') && !lower.endsWith('us') && !lower.endsWith('is')) {
-    candidates.push(lower.slice(0, -1));
-  }
-  return candidates;
-}
-
-const COMMON_SPECIES_INDEX = (() => {
-  const exactMap = new Map<string, CommonSpeciesEntry>();
-  const foldedMap = new Map<string, CommonSpeciesEntry>();
-  for (const item of BILINGUAL_SPECIES_ENTRIES) {
-    for (const alias of item.aliases) {
-      exactMap.set(toTrLower(alias), item.entry);
-      foldedMap.set(foldTurkishChars(alias), item.entry);
-    }
-  }
-  return { exactMap, foldedMap };
-})();
-
-function lookupCommonSpeciesEntry(query: string): CommonSpeciesEntry | null {
-  const lower = toTrLower(query);
-  for (const variant of stripCommonPlurals(lower)) {
-    const exact = COMMON_SPECIES_INDEX.exactMap.get(variant);
-    if (exact) return exact;
-  }
-  const folded = foldTurkishChars(query);
-  for (const variant of stripCommonPlurals(folded)) {
-    const match = COMMON_SPECIES_INDEX.foldedMap.get(variant);
-    if (match) return match;
-  }
-  return null;
-}
-
-function formatScientificCandidate(raw: string): string {
-  const parts = normalizeSearchQuery(raw).split(' ');
-  if (parts.length >= 2 && parts.every(p => /^[a-zA-ZçğıöşüÇĞİÖŞÜ-]+$/.test(p))) {
-    const genus = parts[0].charAt(0).toUpperCase() + parts[0].slice(1).toLowerCase();
-    const rest = parts.slice(1).map(p => p.toLowerCase());
-    return [genus, ...rest].join(' ');
-  }
-  return normalizeSearchQuery(raw);
-}
-
-interface ParsedParentheticalQuery {
-  hasParentheses: boolean;
-  outerText: string;
-  innerText: string;
-  innerLooksLikeAuthority: boolean;
-}
-
-function extractParentheticalParts(raw: string): ParsedParentheticalQuery {
-  const clean = normalizeSearchQuery(raw).replace(/（/g, '(').replace(/）/g, ')');
-  const match = clean.match(/^(.+?)\s*\(([^()]+)\)\s*$/);
-  if (!match) {
-    return {
-      hasParentheses: false,
-      outerText: clean,
-      innerText: '',
-      innerLooksLikeAuthority: false,
-    };
-  }
-  const outerText = match[1].trim();
-  const innerText = match[2].trim();
-  const innerLooksLikeAuthority = /\d{4}|,|\bet\s+al\.?\b|\bL\.$/i.test(innerText);
-  return {
-    hasParentheses: true,
-    outerText,
-    innerText,
-    innerLooksLikeAuthority,
-  };
-}
-
-function isScientificBinomialCandidate(text: string): boolean {
-  const parts = normalizeSearchQuery(text).split(' ').filter(Boolean);
-  if (parts.length < 2 || parts.length > 3) return false;
-  return parts.every(p => /^[a-zA-Z-]+$/.test(p));
-}
-
-const DISALLOWED_COMMON_KINGDOMS = new Set([
-  'viruses',
-  'pararnavirae',
-  'shotokuvirae',
-  'bamfordvirae',
-  'orthornavirae',
-  'bacteria',
-  'archaea',
-  'plantae',
-  'fungi',
-  'chromista',
-  'protozoa',
-]);
-
-const ANIMAL_INAT_ICONIC_TAXA = new Set([
-  'animalia',
-  'mammalia',
-  'aves',
-  'reptilia',
-  'amphibia',
-  'actinopterygii',
-  'mollusca',
-  'arachnida',
-  'insecta',
-]);
-
-export interface SpeciesRule {
-  scientificName: string;
-  turkishName: string;
-  family: string;
-  patterns: RegExp[];
-}
-
-export const SPECIES_RECOGNITION_RULES: SpeciesRule[] = [
-  // 1. Bozayı (Ursus arctos) - "boz ayıların", "bozayılar", "ursus arctos"
-  {
-    scientificName: 'Ursus arctos',
-    turkishName: 'Bozayı',
-    family: 'Ursidae',
-    patterns: [
-      /(?:^|[^\p{L}\p{N}])(boz\s*ay[ıi]|ursus\s+arctos)(?:lar|ler)?(?:[ıiuü]|n[ıiuü]|[ıiuü]n|n[ıiuü]n|[ae]|y[ae]|[dt][ae]|[dt][ae]n)?(?=[^\p{L}\p{N}]|$)/iu,
-    ],
-  },
-  // 2. Vaşak (Lynx lynx) - "vaşak", "vaşaklar", "vaşakların", "vaşağın"
-  {
-    scientificName: 'Lynx lynx',
-    turkishName: 'Bayağı Vaşak',
-    family: 'Felidae',
-    patterns: [
-      /(?:^|[^\p{L}\p{N}])(baya[gğ]ı\s+va[sş]ak|lynx\s+lynx)(?=[^\p{L}\p{N}]|$)/iu,
-      /(?:^|[^\p{L}\p{N}])va[sş]a[kğ](?:lar|ler)?(?:[ıiuü]|n[ıiuü]|[ıiuü]n|n[ıiuü]n|[ae]|y[ae]|[dt][ae]|[dt][ae]n)?(?=[^\p{L}\p{N}]|$)/iu,
-    ],
-  },
-  // 3. Bozkurt / Kurt (Canis lupus) - "bozkurt", "kurt", "kurtların", "kurdun"
-  {
-    scientificName: 'Canis lupus',
-    turkishName: 'Bozkurt',
-    family: 'Canidae',
-    patterns: [
-      /(?:^|[^\p{L}\p{N}])(bozkurt|canis\s+lupus)(?:lar|ler)?(?:[ıiuü]|n[ıiuü]|[ıiuü]n|n[ıiuü]n|[ae]|y[ae]|[dt][ae]|[dt][ae]n)?(?=[^\p{L}\p{N}]|$)/iu,
-      /(?:^|[^\p{L}\p{N}])(kurt|kurd)(?:lar|ler)?(?:[ıiuü]|n[ıiuü]|[ıiuü]n|n[ıiuü]n|[ae]|y[ae]|[dt][ae]|[dt][ae]n)?(?=[^\p{L}\p{N}]|$)/iu,
-    ],
-  },
-  // 4. Caretta caretta - "caretta caretta", "carettaların", "deniz kaplumbağası"
-  {
-    scientificName: 'Caretta caretta',
-    turkishName: 'İribaş Deniz Kaplumbağası',
-    family: 'Cheloniidae',
-    patterns: [
-      /(?:^|[^\p{L}\p{N}])(caretta(?:\s+caretta)?)(?=[^\p{L}\p{N}]|$)/iu,
-      /(?:^|[^\p{L}\p{N}])deniz\s+kaplumba[gğ]as[ıi](?:lar|ler)?(?:[ıiuü]|n[ıiuü]|[ıiuü]n|n[ıiuü]n|[ae]|y[ae]|[dt][ae]|[dt][ae]n)?(?=[^\p{L}\p{N}]|$)/iu,
-    ],
-  },
-  // 5. Akdeniz Foku (Monachus monachus) - "akdeniz foku", "akdeniz foklarının"
-  {
-    scientificName: 'Monachus monachus',
-    turkishName: 'Akdeniz Foku',
-    family: 'Phocidae',
-    patterns: [
-      /(?:^|[^\p{L}\p{N}])(akdeniz\s+foku|monachus\s+monachus|deniz\s+foku)(?:lar|ler)?(?:[ıiuü]|n[ıiuü]|[ıiuü]n|n[ıiuü]n|[ae]|y[ae]|[dt][ae]|[dt][ae]n)?(?=[^\p{L}\p{N}]|$)/iu,
-      /(?:^|[^\p{L}\p{N}])fok(?:lar|ler)?(?:[ıiuü]|n[ıiuü]|[ıiuü]n|n[ıiuü]n|[ae]|y[ae]|[dt][ae]|[dt][ae]n)?(?=[^\p{L}\p{N}]|$)/iu,
-    ],
-  },
-  // 6. Toros Kurbağası (Rana holtzi)
-  {
-    scientificName: 'Rana holtzi',
-    turkishName: 'Toros Kurbağası',
-    family: 'Ranidae',
-    patterns: [
-      /(?:^|[^\p{L}\p{N}])(toros\s+kurba[gğ]as[ıi]|rana\s+holtzi)(?:lar|ler)?(?:[ıiuü]|n[ıiuü]|[ıiuü]n|n[ıiuü]n|[ae]|y[ae]|[dt][ae]|[dt][ae]n)?(?=[^\p{L}\p{N}]|$)/iu,
-    ],
-  },
-  // 7. Kelaynak (Geronticus eremita)
-  {
-    scientificName: 'Geronticus eremita',
-    turkishName: 'Kelaynak',
-    family: 'Threskiornithidae',
-    patterns: [
-      /(?:^|[^\p{L}\p{N}])(kelayna[kğ]|geronticus\s+eremita)(?:lar|ler)?(?:[ıiuü]|n[ıiuü]|[ıiuü]n|n[ıiuü]n|[ae]|y[ae]|[dt][ae]|[dt][ae]n)?(?=[^\p{L}\p{N}]|$)/iu,
-    ],
-  },
-  // 8. Çizgili Sırtlan (Hyaena hyaena)
-  {
-    scientificName: 'Hyaena hyaena',
-    turkishName: 'Çizgili Sırtlan',
-    family: 'Hyaenidae',
-    patterns: [
-      /\b([cç]izgili\s+s[ıi]rtlan|hyaena\s+hyaena)\b/iu,
-      /\bs[ıi]rtlan(?:lar|ler)?(?:[ıiuü]|n[ıiuü]|[ıiuü]n|n[ıiuü]n|[ae]|y[ae]|[dt][ae]|[dt][ae]n)?\b/iu,
-    ],
-  },
-  // 9. Yaban Kedisi (Felis silvestris)
-  {
-    scientificName: 'Felis silvestris',
-    turkishName: 'Yaban Kedisi',
-    family: 'Felidae',
-    patterns: [
-      /\b(yaban\s+kedisi|felis\s+silvestris)(?:ler)?(?:[ıiuü]|n[ıiuü]|[ıiuü]n|n[ıiuü]n|[ae]|y[ae]|[dt][ae]|[dt][ae]n)?\b/iu,
-    ],
-  },
-  // 10. Anadolu Leoparı / Pars (Panthera pardus)
-  {
-    scientificName: 'Panthera pardus',
-    turkishName: 'Anadolu Leoparı',
-    family: 'Felidae',
-    patterns: [
-      /\b(anadolu\s+leopar[ıi]|anadolu\s+pars[ıi]|panthera\s+pardus)\b/iu,
-      /\b(leopar|pars)(?:lar|ler)?(?:[ıiuü]|n[ıiuü]|[ıiuü]n|n[ıiuü]n|[ae]|y[ae]|[dt][ae]|[dt][ae]n)?\b/iu,
-    ],
-  },
-  // 11. Kafkas Semenderi (Mertensiella caucasica)
-  {
-    scientificName: 'Mertensiella caucasica',
-    turkishName: 'Kafkas Semenderi',
-    family: 'Salamandridae',
-    patterns: [
-      /\b(kafkas\s+semenderi|mertensiella\s+caucasica)(?:ler)?(?:[ıiuü]|n[ıiuü]|[ıiuü]n|n[ıiuü]n|[ae]|y[ae]|[dt][ae]|[dt][ae]n)?\b/iu,
-    ],
-  },
-  // 12. Kaya Kartalı (Aquila chrysaetos)
-  {
-    scientificName: 'Aquila chrysaetos',
-    turkishName: 'Kaya Kartalı',
-    family: 'Accipitridae',
-    patterns: [
-      /\b(kaya\s+kartal[ıi]|aquila\s+chrysaetos)(?:lar|ler)?(?:[ıiuü]|n[ıiuü]|[ıiuü]n|n[ıiuü]n|[ae]|y[ae]|[dt][ae]|[dt][ae]n)?\b/iu,
-    ],
-  },
-  // 13. Şah Kartal (Aquila heliaca)
-  {
-    scientificName: 'Aquila heliaca',
-    turkishName: 'Şah Kartal',
-    family: 'Accipitridae',
-    patterns: [
-      /\b([sş]ah\s+kartal[ıi]?|aquila\s+heliaca)(?:lar|ler)?(?:[ıiuü]|n[ıiuü]|[ıiuü]n|n[ıiuü]n|[ae]|y[ae]|[dt][ae]|[dt][ae]n)?\b/iu,
-    ],
-  },
-  // 14. Toy Kuşu (Otis tarda)
-  {
-    scientificName: 'Otis tarda',
-    turkishName: 'Toy Kuşu',
-    family: 'Otididae',
-    patterns: [
-      /\b(toy(\s+ku[sş]u)?|otis\s+tarda)(?:lar|ler)?(?:[ıiuü]|n[ıiuü]|[ıiuü]n|n[ıiuü]n|[ae]|y[ae]|[dt][ae]|[dt][ae]n)?\b/iu,
-    ],
-  },
-  // 15. Yeşil Deniz Kaplumbağası (Chelonia mydas)
-  {
-    scientificName: 'Chelonia mydas',
-    turkishName: 'Yeşil Deniz Kaplumbağası',
-    family: 'Cheloniidae',
-    patterns: [
-      /\b(ye[sş]il\s+deniz\s+kaplumba[gğ]as[ıi]|chelonia\s+mydas)\b/iu,
-    ],
-  },
-  // 16. Kafkas Engereği (Vipera kaznakovi)
-  {
-    scientificName: 'Vipera kaznakovi',
-    turkishName: 'Kafkas Burunlu Engereği',
-    family: 'Viperidae',
-    patterns: [
-      /\b(kafkas\s+engere[gğ]i|vipera\s+kaznakovi)(?:ler)?(?:[ıiuü]|n[ıiuü]|[ıiuü]n|n[ıiuü]n|[ae]|y[ae]|[dt][ae]|[dt][ae]n)?\b/iu,
-    ],
-  },
-  // 17. Afalina / Yunus (Tursiops truncatus)
-  {
-    scientificName: 'Tursiops truncatus',
-    turkishName: 'Afalina (Şişeburunlu Yunus)',
-    family: 'Delphinidae',
-    patterns: [
-      /\b([sş]i[sş]eburunlu\s+yunus|tursiops\s+truncatus|afalina)\b/iu,
-      /\byunus(?:lar|ler)?(?:[ıiuü]|n[ıiuü]|[ıiuü]n|n[ıiuü]n|[ae]|y[ae]|[dt][ae]|[dt][ae]n)?\b/iu,
-    ],
-  },
-  // 18. Aslan (Panthera leo)
-  {
-    scientificName: 'Panthera leo',
-    turkishName: 'Aslan',
-    family: 'Felidae',
-    patterns: [
-      /\b(aslan|panthera\s+leo)(?:lar|ler)?(?:[ıiuü]|n[ıiuü]|[ıiuü]n|n[ıiuü]n|[ae]|y[ae]|[dt][ae]|[dt][ae]n)?\b/iu,
-    ],
-  },
-  // 19. Kaplan (Panthera tigris)
-  {
-    scientificName: 'Panthera tigris',
-    turkishName: 'Kaplan',
-    family: 'Felidae',
-    patterns: [
-      /\b(kaplan|panthera\s+tigris)(?:lar|ler)?(?:[ıiuü]|n[ıiuü]|[ıiuü]n|n[ıiuü]n|[ae]|y[ae]|[dt][ae]|[dt][ae]n)?\b/iu,
-    ],
-  },
-  // 20. Genel Ayı (Ursus arctos) - checked last if not matched as boz ayı
-  {
-    scientificName: 'Ursus arctos',
-    turkishName: 'Bozayı',
-    family: 'Ursidae',
-    patterns: [
-      /(?:^|[^\p{L}])(ay[ıi])(?:lar|ler)?(?:[ıiuü]|n[ıiuü]|[ıiuü]n|n[ıiuü]n|[ae]|y[ae]|[dt][ae]|[dt][ae]n)?(?=[^\p{L}]|$)/iu,
-    ],
-  },
-];
-
-/**
- * Doğal dildeki kullanıcı araştırma talebini parametrelere ayırma fonksiyonu
- */
-export function extractSpeciesAndParameters(
-  rawQuery: string,
-  defaultCountry: string = 'TR'
-): {
-  foundSpecies: boolean;
-  parameters?: ResearchParameters;
-  resolvedScientificName?: string;
-  error?: string;
-} {
-  const text = (rawQuery || '').trim();
-  if (!text) {
-    return {
-      foundSpecies: false,
-      error: 'Lütfen bir araştırma görevi veya soru girin.',
-    };
-  }
-
-  // Normalize Turkish characters and punctuation
-  const normalized = text
-    .replace(/[\u2018\u2019\u201A\u201B\u2032\u2035']/g, "'")
-    .replace(/[\u201C\u201D\u201E\u201F\u2033\u2036"]/g, '"');
-
-  // 1. Match against biological rules
-  let matchedRule: SpeciesRule | null = null;
-  for (const rule of SPECIES_RECOGNITION_RULES) {
-    for (const pattern of rule.patterns) {
-      if (pattern.test(normalized)) {
-        matchedRule = rule;
-        break;
-      }
-    }
-    if (matchedRule) break;
-  }
-
-  let scientificName = matchedRule?.scientificName;
-  let turkishName = matchedRule?.turkishName;
-
-  // 2. Check for Latin binomial names (e.g. "Ursus arctos", "Lutra lutra")
-  if (!matchedRule) {
-    const binomialMatch = normalized.match(/\b([A-Z][a-z]{2,}\s+[a-z]{3,})\b/);
-    if (binomialMatch && binomialMatch[1]) {
-      const candidate = binomialMatch[1];
-      const isTurkishStopPhrase = /\b(türkiye|türkiyede|kayıt|kayıtları|kayıtlarını|gözlem|gözlemleri|yıllık|verileri|raporu|bana|lütfen|hakkında|nedir|hangi|nerede|arşiv|analiz|harita|atlas|tüm|bölge|bölgeler|iller|yıllara|en|fazla|bulunan|bilgi|ver)\b/i.test(candidate);
-      if (!isTurkishStopPhrase) {
-        scientificName = candidate;
-        turkishName = candidate;
-      }
-    }
-  }
-
-  // 3. Fallback to dictionary direct lookups
-  if (!scientificName) {
-    const lowerClean = normalized.toLowerCase();
-    for (const [key, val] of Object.entries(COMMON_TURKISH_SPECIES)) {
-      const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const regex = new RegExp(`(?:^|[^\\p{L}])${escaped}(?:lar|ler)?(?:[^\\p{L}]|$)`, 'iu');
-      if (regex.test(lowerClean)) {
-        scientificName = val.scientificName;
-        turkishName = val.turkishName;
-        break;
-      }
-    }
-  }
-
-  if (!scientificName) {
-    return {
-      foundSpecies: false,
-      error: 'Araştırılacak canlı türü tespit edilemedi. Lütfen araştırmak istediğiniz canlı türünün adını (Türkçe veya bilimsel adıyla) belirtin (Örn: Bozayı, Vaşak, Bozkurt, Caretta caretta, Akdeniz Foku veya Ursus arctos).',
-    };
-  }
-
-  // 4. Extract Year Range
-  const currentYear = new Date().getFullYear();
-  let startYear: number | undefined;
-  let endYear: number | undefined;
-  let dateRangeText = 'Tüm Tarihsel Kayıtlar (GBIF Arşivi)';
-
-  // "son X yıl" / "son X yıllık" / "son X yılda" / "son X yıldaki" / "son X yılın"
-  const lastNYearsMatch = normalized.match(/\bson\s+(\d+|on|beş|yirmi|üç|iki)\s+yıl(?:lık|da|daki|dan|den|ın|in|ı|i)?\b/iu);
-  if (lastNYearsMatch) {
-    let numYears = 10;
-    const word = lastNYearsMatch[1].toLowerCase();
-    if (word === 'on') numYears = 10;
-    else if (word === 'beş') numYears = 5;
-    else if (word === 'yirmi') numYears = 20;
-    else if (word === 'üç') numYears = 3;
-    else if (word === 'iki') numYears = 2;
-    else numYears = parseInt(word, 10);
-
-    if (!isNaN(numYears) && numYears > 0) {
-      startYear = currentYear - numYears;
-      endYear = currentYear;
-      dateRangeText = `Son ${numYears} yıl (${startYear} – ${endYear})`;
-    }
-  }
-
-  // "YYYY - YYYY" or "YYYY ile YYYY"
-  if (!startYear) {
-    const rangeMatch = normalized.match(/\b(19\d\d|20\d\d)\s*(?:[-–—/]|ile|ve)\s*(19\d\d|20\d\d)\b/iu);
-    if (rangeMatch) {
-      startYear = parseInt(rangeMatch[1], 10);
-      endYear = parseInt(rangeMatch[2], 10);
-      if (startYear > endYear) {
-        const tmp = startYear;
-        startYear = endYear;
-        endYear = tmp;
-      }
-      dateRangeText = `${startYear} – ${endYear} Yılları Arası`;
-    }
-  }
-
-  // "YYYY sonrası" / "YYYY yılından sonra"
-  if (!startYear) {
-    const afterMatch = normalized.match(/\b(19\d\d|20\d\d)\s*(?:yılından\s+sonra|sonrası|itibaren)\b/iu);
-    if (afterMatch) {
-      startYear = parseInt(afterMatch[1], 10);
-      endYear = currentYear;
-      dateRangeText = `${startYear} Yılından Günümüze`;
-    }
-  }
-
-  // 5. Extract Country
-  let country = defaultCountry === 'TR' ? 'Türkiye' : 'Küresel / Tüm Dünya';
-  let countryCode = defaultCountry;
-
-  if (/\b(küresel|dünya|dünyada|dünya\s+genelinde|global)\b/iu.test(normalized)) {
-    country = 'Küresel / Tüm Dünya';
-    countryCode = '';
-  } else if (/\b(türkiye(?:'deki|deki|'de|de)?|turkey|anadolu(?:'da|da)?)\b/iu.test(normalized)) {
-    country = 'Türkiye';
-    countryCode = 'TR';
-  }
-
-  // 6. Extract Analysis Type and Geographic Scope
-  const analysisType = /\b(yıllara\s+göre|zamansal|yıllık|değişim|trend|artış|azalış)\b/iu.test(normalized)
-    ? 'Yıllık gözlem sayıları ve zamansal trend analizi'
-    : 'Genel biyoçeşitlilik ve arşiv kayıt analizi';
-
-  const geographicScope = /\b(il|iller|bölge|bölgeler|dağılım|nerede|yoğunluk|sıcak\s+nokta)\b/iu.test(normalized)
-    ? 'En fazla kayıt bulunan iller ve coğrafi sıcak noktalar'
-    : 'Ulusal ve bölgesel coğrafi dağılım';
-
-  return {
-    foundSpecies: true,
-    resolvedScientificName: scientificName,
-    parameters: {
-      speciesName: turkishName || scientificName,
-      scientificName,
-      country,
-      countryCode,
-      startYear,
-      endYear,
-      dateRangeText,
-      analysisType,
-      geographicScope,
-    },
-  };
-}
-
-/**
- * Kullanıcı metninde iki farklı türün karşılaştırılmak istenip istenmediğini kontrol eder
- */
-export function extractComparisonSpecies(
-  rawQuery: string
-): { isComparison: boolean; speciesA?: string; speciesB?: string } {
-  const text = (rawQuery || '').trim();
-  if (!text) return { isComparison: false };
-
-  const isCompareIntent = /\b(karşılaştır|kıyasla|kıyas|farkı|farkları|vs|versus)\b/iu.test(text) ||
-    /\b(ile|ve)\b/iu.test(text);
-
-  if (!isCompareIntent) return { isComparison: false };
-
-  const matchedSpecies: { scientificName: string; turkishName: string }[] = [];
-
-  for (const rule of SPECIES_RECOGNITION_RULES) {
-    for (const pattern of rule.patterns) {
-      if (pattern.test(text)) {
-        if (!matchedSpecies.some(m => m.scientificName === rule.scientificName)) {
-          matchedSpecies.push({ scientificName: rule.scientificName, turkishName: rule.turkishName });
-        }
-        break;
-      }
-    }
-    if (matchedSpecies.length >= 2) break;
-  }
-
-  if (matchedSpecies.length >= 2) {
-    return {
-      isComparison: true,
-      speciesA: matchedSpecies[0].scientificName,
-      speciesB: matchedSpecies[1].scientificName,
-    };
-  }
-
-  return { isComparison: false };
-}
 
 
 // Keşif alanı için 6 ana kategoride seçilmiş türler
@@ -1707,6 +731,9 @@ export const DISCOVERY_SPECIMENS: DiscoverySpecimen[] = [
 interface GbifBackboneMatchResult {
   usageKey?: number;
   acceptedUsageKey?: number;
+  parentKey?: number;
+  speciesKey?: number;
+  species?: string;
   scientificName?: string;
   canonicalName?: string;
   kingdom?: string;
@@ -1751,13 +778,26 @@ async function verifyWithGbifBackbone(scientificCandidate: string): Promise<{
     let synonymOf: string | undefined;
 
     // Sinonim bulunduğunda GBIF Backbone üzerindeki kabul edilmiş taksona yönlendir
-    if (gbifData.status === 'SYNONYM' && gbifData.acceptedUsageKey) {
+    const isSynonymStatus =
+      String(gbifData.status || '').toUpperCase().includes('SYNONYM') ||
+      (typeof gbifData.acceptedUsageKey === 'number' && gbifData.acceptedUsageKey !== gbifData.usageKey);
+
+    if (isSynonymStatus && gbifData.acceptedUsageKey) {
       try {
         const accData = await fetchSpeciesDetailCached(gbifData.acceptedUsageKey);
         if (accData && accData.key) {
           synonymOf = gbifData.canonicalName || gbifData.scientificName;
+          const accRankUpper = String(accData.rank || gbifData.rank || '').toUpperCase();
           resolvedData = {
             usageKey: accData.key,
+            parentKey: typeof accData.parentKey === 'number' ? accData.parentKey : gbifData.parentKey,
+            speciesKey:
+              typeof accData.speciesKey === 'number'
+                ? accData.speciesKey
+                : accRankUpper === 'SPECIES'
+                  ? accData.key
+                  : gbifData.speciesKey,
+            species: accData.species || (accRankUpper === 'SPECIES' ? accData.canonicalName : gbifData.species),
             scientificName: accData.scientificName || gbifData.scientificName,
             canonicalName: accData.canonicalName || gbifData.canonicalName,
             kingdom: accData.kingdom || gbifData.kingdom,
@@ -1775,7 +815,7 @@ async function verifyWithGbifBackbone(scientificCandidate: string): Promise<{
       } catch (synErr) {
         console.warn('Accepted taxon resolution failed:', synErr);
       }
-    } else if (gbifData.status === 'SYNONYM' && gbifData.accepted) {
+    } else if (isSynonymStatus && gbifData.accepted) {
       synonymOf = gbifData.accepted;
     }
 
@@ -1937,13 +977,15 @@ async function resolveCommonNameCandidates(query: string): Promise<{
     }
   }
 
-  if (candidateMap.size === 0 && failedSources > 0) {
+  // Yalnızca hiçbir kaynak geçerli yanıt veremediğinde ağ/servis hatası fırlat;
+  // kısmi başarıda sonuç yoksa NOT_FOUND olarak devam et
+  if (candidateMap.size === 0 && successfulSources === 0 && failedSources > 0) {
     throw new Error(firstErrorMessage || 'Yaygın ad eşleştirme API servislerinden geçerli yanıt alınamadı.');
   }
 
   return {
     candidates: Array.from(candidateMap.values()).sort((a, b) => b.score - a.score),
-    hasSourceError: failedSources > 0,
+    hasSourceError: successfulSources === 0 && failedSources > 0,
     errorMessage: firstErrorMessage,
   };
 }
@@ -1953,7 +995,7 @@ async function resolveCommonNameCandidates(query: string): Promise<{
  */
 export async function matchSpecies(query: string): Promise<SpeciesInfo> {
   const normalizedInput = normalizeSearchQuery(query);
-  const cacheKey = `species-match:v2:${toTrLower(normalizedInput)}`;
+  const cacheKey = `species-match:v6:${toTrLower(normalizedInput)}`;
   const cached = getCached<SpeciesInfo>(cacheKey);
   if (cached) return cached;
 
@@ -2023,14 +1065,19 @@ export async function matchSpecies(query: string): Promise<SpeciesInfo> {
           kingdomLower === 'viruses' ||
           kingdomLower === 'pararnavirae' ||
           kingdomLower === 'shotokuvirae';
-        const hasValidConfidence = (d.confidence ?? 0) >= 75;
+        const isNonAnimalFuzzy =
+          !allowAnyRankFromCommon &&
+          DISALLOWED_COMMON_KINGDOMS.has(kingdomLower) &&
+          (d.matchType !== 'EXACT' || !isScientificBinomialCandidate(candidate));
+        const minConfidence = allowAnyRankFromCommon || d.matchType === 'EXACT' ? 75 : 85;
+        const hasValidConfidence = (d.confidence ?? 0) >= minConfidence;
         const isAcceptedRank =
           d.rank === 'SPECIES' ||
           d.rank === 'SUBSPECIES' ||
           d.rank === 'VARIETY' ||
           (allowAnyRankFromCommon && Boolean(d.usageKey));
 
-        if (!isVirusOrNoise && hasValidConfidence && isAcceptedRank) {
+        if (!isVirusOrNoise && !isNonAnimalFuzzy && hasValidConfidence && isAcceptedRank) {
           resolvedData = d;
           synonymOf = check.synonymOf;
           targetScientific = d.canonicalName || candidate;
@@ -2074,7 +1121,7 @@ export async function matchSpecies(query: string): Promise<SpeciesInfo> {
             isMatched = await tryVerifySpeciesCandidate(chosenEntry.scientificName, true);
           }
         }
-      } else if (wordCount >= 2) {
+      } else if (wordCount >= 2 && !/[çğıöşüÇĞİÖŞÜ]/.test(normalizedInput)) {
         isMatched = await tryVerifySpeciesCandidate(targetScientific, false);
       }
 
@@ -2162,9 +1209,11 @@ export async function matchSpecies(query: string): Promise<SpeciesInfo> {
 
       // Eğer doğrudan bilimsel adla arandıysa çift dilli sözlükten Türkçe/İngilizce ek destek kontrolü
       if (!predefinedTurkishName) {
-        const sciEntry = BILINGUAL_SPECIES_ENTRIES.find(
-          e => e.entry.scientificName.toLowerCase() === canonicalName.toLowerCase()
-        )?.entry;
+        const sciEntry =
+          lookupRegistryEntryByScientificName(canonicalName) ||
+          BILINGUAL_SPECIES_ENTRIES.find(
+            e => e.entry.scientificName.toLowerCase() === canonicalName.toLowerCase()
+          )?.entry;
         if (sciEntry) {
           predefinedTurkishName = sciEntry.turkishName;
           if (!predefinedEnglishName && sciEntry.englishName) {
@@ -2180,7 +1229,7 @@ export async function matchSpecies(query: string): Promise<SpeciesInfo> {
 
       // iNaturalist üzerinden fotoğraf, Türkçe/İngilizce ad ve özet desteği (eksik fotoğrafta Wikipedia/Wikimedia & GBIF StillImage fallback ile; eşzamanlı istekler tekilleştirilir)
       const inatOutcome = await runDedupedInFlight(
-        `match-inat:v3:${canonicalName.toLowerCase()}`,
+        `match-inat:v6:${canonicalName.toLowerCase()}`,
         () => fetchInatTaxon(canonicalName, { includeSummary: true, usageKey: resolvedData.usageKey })
       );
       const inatInfo = inatOutcome.status === 'FOUND' ? inatOutcome.data : null;
@@ -2229,6 +1278,9 @@ export async function matchSpecies(query: string): Promise<SpeciesInfo> {
         family: resolvedData.family,
         genus: resolvedData.genus,
         rank: resolvedData.rank || 'SPECIES',
+        parentKey: resolvedData.parentKey,
+        speciesKey: resolvedData.speciesKey,
+        speciesName: resolvedData.species,
         taxonomicStatus: resolvedData.status || 'ACCEPTED',
         matchType: resolvedData.matchType,
         confidence: resolvedData.confidence,
@@ -2283,6 +1335,7 @@ export interface InatTaxonMetadata {
   summary?: string;
   inatUrl?: string;
   fallbackCheckedWithKey?: number;
+  hasFullDetail?: boolean;
 }
 
 export type InatTaxonFetchOutcome =
@@ -2911,7 +1964,7 @@ export async function verifyImageAssetUrlsBatch(
         setCached(`img-verify:v2:${u}`, itemRes, 30 * 60 * 1000);
       } else if (!isTransientMediaVerifyFailure(itemRes)) {
         setCached(`img-verify:v2:${u}`, itemRes, 10 * 60 * 1000);
-      } else if (!endpointHardUnavailable && transientRetryUrls.length < 8) {
+      } else if (!endpointHardUnavailable && transientRetryUrls.length < 16) {
         transientRetryUrls.push(u);
       }
     }
@@ -3124,7 +2177,7 @@ export async function fetchVerifiedFallbackPhoto(
   const excludeUrls = options?.excludeUrls;
   const useCache = !excludeUrls || excludeUrls.size === 0;
 
-  const cacheKey = `fallback-photo:v4:${sciLower}:${usageKey || 0}:${options?.includeInatSynonymCheck ? 'syn' : 'nosyn'}`;
+  const cacheKey = `fallback-photo:v5:${sciLower}:${usageKey || 0}:${options?.includeInatSynonymCheck ? 'syn' : 'nosyn'}`;
   if (useCache) {
     const cached = getCached<{ kind: 'FOUND'; data: FallbackPhotoResult } | { kind: 'NOT_FOUND' }>(cacheKey);
     if (cached) {
@@ -3297,14 +2350,23 @@ export async function fetchVerifiedFallbackPhoto(
           return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
         });
 
+        const mediaExclusion = getExcludedOppositeKeysForTaxon(usageKey);
         let added = 0;
         for (const occ of sortedResults) {
           if (added >= 3) break;
           if (!occ || !Array.isArray(occ.media)) continue;
+          const occAcceptedKey = Number(occ.acceptedTaxonKey);
+          const occTaxonKey = Number(occ.taxonKey);
+          if (
+            mediaExclusion.allMediaExcludedKeys.has(occAcceptedKey) ||
+            mediaExclusion.allMediaExcludedKeys.has(occTaxonKey)
+          ) {
+            continue;
+          }
           const occKeyMatches =
             Number(occ.speciesKey) === Number(usageKey) ||
-            Number(occ.acceptedTaxonKey) === Number(usageKey) ||
-            Number(occ.taxonKey) === Number(usageKey);
+            occAcceptedKey === Number(usageKey) ||
+            occTaxonKey === Number(usageKey);
           if (!occKeyMatches) continue;
 
           for (const m of occ.media) {
@@ -3465,17 +2527,19 @@ export async function fetchInatTaxon(
   const includeSummary = options.includeSummary ?? true;
   const skipFallbackPhoto = options.skipFallbackPhoto ?? false;
   const usageKey = options.usageKey;
-  const cacheKey = `inat-taxon:v4:${cleanSci}`;
-  const notFoundKey = `inat-taxon-nf:v4:${cleanSci}:${skipFallbackPhoto ? 0 : (usageKey || 0)}`;
+  const cacheKey = `inat-taxon:v6:${cleanSci}`;
+  const notFoundKey = `inat-taxon-nf:v6:${cleanSci}:${skipFallbackPhoto ? 0 : (usageKey || 0)}`;
+  const isCachedOutcomeSatisfied = (entry: InatTaxonFetchOutcome | null | undefined): boolean =>
+    Boolean(
+      entry &&
+      entry.status === 'FOUND' &&
+      (!includeSummary || entry.data.hasFullDetail) &&
+      (Boolean(entry.data.photoUrl) || skipFallbackPhoto || !usageKey || entry.data.fallbackCheckedWithKey === usageKey)
+    );
+
   const cachedOutcome = getCached<InatTaxonFetchOutcome>(cacheKey);
-  if (cachedOutcome) {
-    if (
-      cachedOutcome.status === 'FOUND' &&
-      (!includeSummary || cachedOutcome.data.summary !== undefined) &&
-      (Boolean(cachedOutcome.data.photoUrl) || skipFallbackPhoto || !usageKey || cachedOutcome.data.fallbackCheckedWithKey === usageKey)
-    ) {
-      return cachedOutcome;
-    }
+  if (cachedOutcome && isCachedOutcomeSatisfied(cachedOutcome)) {
+    return cachedOutcome;
   }
   const cachedNotFound = getCached<InatTaxonFetchOutcome>(notFoundKey);
   if (cachedNotFound && cachedNotFound.status === 'NOT_FOUND') {
@@ -3483,6 +2547,14 @@ export async function fetchInatTaxon(
   }
 
   return runDedupedInFlight(`in-flight:inat:${cleanSci}:${includeSummary ? 'full' : 'lite'}:${skipFallbackPhoto ? 'nofb' : (usageKey || 0)}`, async () => {
+    const recheckCached = getCached<InatTaxonFetchOutcome>(cacheKey);
+    if (recheckCached && isCachedOutcomeSatisfied(recheckCached)) {
+      return recheckCached;
+    }
+    const recheckNotFound = getCached<InatTaxonFetchOutcome>(notFoundKey);
+    if (recheckNotFound && recheckNotFound.status === 'NOT_FOUND') {
+      return recheckNotFound;
+    }
     const findExactMatch = (results: any[]) => {
       const exactSpecies = results.find(
         (t: any) =>
@@ -3590,6 +2662,7 @@ export async function fetchInatTaxon(
               summary: includeSummary ? '' : undefined,
               inatUrl: fallbackPhoto.inatUrl,
               fallbackCheckedWithKey: usageKey,
+              hasFullDetail: includeSummary,
             },
           };
           setCached(cacheKey, fallbackFound, 30 * 60 * 1000);
@@ -3662,9 +2735,27 @@ export async function fetchInatTaxon(
         }
       }
 
+      const latestCached = getCached<InatTaxonFetchOutcome>(cacheKey) ?? cachedOutcome;
+      const rawPrefTr = typeof taxon.preferred_common_name === 'string' ? taxon.preferred_common_name.trim() : '';
+      const effectiveEnLower = (
+        englishCommonName ||
+        (latestCached?.status === 'FOUND' ? latestCached.data.englishName : undefined) ||
+        ''
+      ).trim().toLowerCase();
+      const validPrefTr =
+        rawPrefTr &&
+        rawPrefTr.toLowerCase() !== cleanSci &&
+        (!effectiveEnLower || rawPrefTr.toLowerCase() !== effectiveEnLower)
+          ? rawPrefTr
+          : undefined;
       const preservedTurkishName =
-        taxon.preferred_common_name ||
-        (cachedOutcome?.status === 'FOUND' ? cachedOutcome.data.turkishName : undefined);
+        validPrefTr ||
+        (latestCached?.status === 'FOUND' &&
+        latestCached.data.hasFullDetail &&
+        latestCached.data.turkishName &&
+        (!effectiveEnLower || latestCached.data.turkishName.trim().toLowerCase() !== effectiveEnLower)
+          ? latestCached.data.turkishName
+          : undefined);
 
       const found: InatTaxonFetchOutcome = {
         status: 'FOUND',
@@ -3679,11 +2770,12 @@ export async function fetchInatTaxon(
           summary: taxon.wikipedia_summary,
           inatUrl: `https://www.inaturalist.org/taxa/${taxon.id}`,
           fallbackCheckedWithKey: skipFallbackPhoto ? undefined : usageKey,
+          hasFullDetail: includeSummary,
         },
       };
 
-      // Eğer mevcut önbellekte summary varsa lite çağrısı onu ezmesin; fotoğrafı boşsa yalnızca fallback kontrol edilmişse önbelleğe yaz
-      if ((includeSummary || !cachedOutcome || cachedOutcome.status !== 'FOUND') && (photoUrl || !skipFallbackPhoto) && !usedUnverifiedPhotoFallback) {
+      // Eğer mevcut önbellekte full detail varsa lite çağrısı onu ezmesin; fotoğrafı boşsa yalnızca fallback kontrol edilmişse önbelleğe yaz
+      if ((includeSummary || !cachedOutcome || cachedOutcome.status !== 'FOUND' || !cachedOutcome.data.hasFullDetail) && (photoUrl || !skipFallbackPhoto) && !usedUnverifiedPhotoFallback) {
         setCached(cacheKey, found, 30 * 60 * 1000);
       }
       return found;
@@ -3767,6 +2859,196 @@ export function extractValidYear(
   return { hasRawDate: false, isInvalid: false };
 }
 
+const KNOWN_DOMESTIC_TAXON_KEYS = new Set<number>([
+  2435035, // Felis catus
+  6164210, // Canis lupus familiaris
+  5219200, // Canis familiaris (synonym)
+  2441022, // Bos taurus
+  2441110, // Ovis aries
+  2441056, // Capra hircus
+  2440886, // Equus caballus
+  2440891, // Equus asinus
+  9457155, // Gallus gallus f. domesticus
+  7548673, // Gallus gallus domesticus (synonym)
+  9577769, // Anas platyrhynchos f. domesticus
+  11120597, // Anas platyrhynchos domestica
+  9310871, // Columba livia f. domestica
+  10887517, // Columba livia domestica
+  11374585, // Sus scrofa domesticus
+]);
+
+const KNOWN_DOMESTIC_SUBTAXON_VARIANTS = new Set<string>([
+  'gallus gallus f. domesticus',
+  'anas platyrhynchos f. domesticus',
+  'anas platyrhynchos domestica',
+  'columba livia f. domestica',
+  'columba livia var. domestica',
+]);
+
+const KNOWN_WILD_COUNTERPART_KEYS = new Set<number>([
+  5219173, // Canis lupus
+  4262706, // Capra hircus aegagrus
+  4409366, // Capra aegagrus (synonym)
+  7705930, // Sus scrofa
+  9326020, // Gallus gallus
+  9761484, // Anas platyrhynchos
+  2495414, // Columba livia
+]);
+
+const KNOWN_WILD_COUNTERPART_NAMES = new Set<string>([
+  'canis lupus',
+  'capra hircus aegagrus',
+  'capra aegagrus',
+  'sus scrofa',
+  'gallus gallus',
+  'anas platyrhynchos',
+  'columba livia',
+]);
+
+/**
+ * Alt takson veya ana tür için üç durumlu evcil/yabani statü belirler:
+ * - true: kesin olarak evcil
+ * - false: kesin olarak yabani
+ * - undefined: statü belirlenemiyor (bilinmeyen taksonlar varsayılan olarak yabani/evcil sayılmaz)
+ */
+function isDomesticTaxonForFallback(
+  canonicalName?: string,
+  usageKey?: number
+): boolean | undefined {
+  if (typeof usageKey === 'number' && Number.isFinite(usageKey)) {
+    if (KNOWN_DOMESTIC_TAXON_KEYS.has(usageKey)) return true;
+    if (KNOWN_WILD_COUNTERPART_KEYS.has(usageKey)) return false;
+  }
+
+  const cleanLower = normalizeSearchQuery(canonicalName || '').toLowerCase();
+  if (!cleanLower) return undefined;
+
+  const regEntry = lookupRegistryEntryByScientificName(cleanLower);
+  if (regEntry && typeof regEntry.isDomestic === 'boolean') {
+    return regEntry.isDomestic;
+  }
+
+  if (
+    DOMESTIC_CANONICAL_NAMES.has(cleanLower) ||
+    KNOWN_DOMESTIC_SUBTAXON_VARIANTS.has(cleanLower)
+  ) {
+    return true;
+  }
+
+  if (KNOWN_WILD_COUNTERPART_NAMES.has(cleanLower)) {
+    return false;
+  }
+
+  return undefined;
+}
+
+const MAX_TAXON_FACET_PAGES = 10;
+const MAX_MULTI_ACCEPTED_TAXON_KEYS = 150;
+
+// Karışık ana tür aramalarında (Madde 5B) dışlanacak karşıt evcil/yabani acceptedTaxonKey listesi
+// (7 ana tür, toplam 15 dışlanan acceptedTaxonKey; Felis catus #2435035 hibrit/tartışmalı alt takson nedeniyle kapsam dışı)
+const MIXED_PARENT_EXCLUDED_CHILD_KEYS = new Map<number, ReadonlySet<number>>([
+  [5219173, new Set([6164210])], // Canis lupus (yabani) -> Canis lupus familiaris (evcil)
+  [7705930, new Set([11374585])], // Sus scrofa (yabani) -> Sus scrofa domesticus (evcil)
+  [9326020, new Set([9457155])], // Gallus gallus (yabani) -> Gallus gallus f. domesticus (evcil)
+  [9761484, new Set([9577769, 11120597])], // Anas platyrhynchos (yabani) -> f. domesticus / domestica (evcil)
+  [2495414, new Set([10729360, 9310871, 10887517])], // Columba livia (yabani) -> var./f./domestica (evcil)
+  [2441056, new Set([4262706])], // Capra hircus (evcil) -> Capra hircus aegagrus (yabani)
+  [2441110, new Set([4262537, 4262554, 4262553, 4262535, 4262536, 4262545])], // Ovis aries (evcil) -> yabani Asya muflonu/urial alt türleri
+]);
+
+// GBIF omurgasında acceptedTaxonKey değeri doğrudan ana türe bağlanan, yalnızca taxonKey düzeyinde tespit edilebilen evcil sinonimler
+// (2 ana tür, toplam 2 doğrudan evcil sinonim taxonKey)
+const MIXED_PARENT_EXCLUDED_SYNONYM_KEYS = new Map<number, ReadonlySet<number>>([
+  [7705930, new Set([7792440])], // Sus scrofa -> Sus domesticus
+  [9326020, new Set([11004366])], // Gallus gallus -> Gallus domesticus
+]);
+
+// Dışlanan acceptedTaxonKey'lerin bilinen sinonim taxonKey eşleşmeleri (Occurrence medya elemesi için)
+const MIXED_PARENT_ALIAS_SYNONYM_KEYS = new Map<number, ReadonlySet<number>>([
+  [5219173, new Set([5219200])], // Canis familiaris -> acceptedTaxonKey: 6164210
+  [9326020, new Set([7548673])], // Gallus gallus domesticus -> acceptedTaxonKey: 9457155
+  [2441056, new Set([4409366])], // Capra aegagrus -> acceptedTaxonKey: 4262706
+]);
+
+function getExcludedOppositeKeysForTaxon(usageKey?: number): {
+  childKeys: ReadonlySet<number>;
+  synonymKeys: ReadonlySet<number>;
+  allMediaExcludedKeys: ReadonlySet<number>;
+} {
+  const empty = new Set<number>();
+  if (typeof usageKey !== 'number' || !Number.isFinite(usageKey)) {
+    return { childKeys: empty, synonymKeys: empty, allMediaExcludedKeys: empty };
+  }
+  const childKeys = MIXED_PARENT_EXCLUDED_CHILD_KEYS.get(usageKey) || empty;
+  const synonymKeys = MIXED_PARENT_EXCLUDED_SYNONYM_KEYS.get(usageKey) || empty;
+  const aliasKeys = MIXED_PARENT_ALIAS_SYNONYM_KEYS.get(usageKey) || empty;
+  const allMediaExcludedKeys = new Set<number>([...childKeys, ...synonymKeys, ...aliasKeys]);
+  return { childKeys, synonymKeys, allMediaExcludedKeys };
+}
+
+function buildMixedTaxonFacetParams(usageKey?: number): string {
+  if (typeof usageKey !== 'number' || !Number.isFinite(usageKey)) return '';
+  let extra = '';
+  if (MIXED_PARENT_EXCLUDED_CHILD_KEYS.has(usageKey)) {
+    extra += '&facet=acceptedTaxonKey';
+  }
+  if (MIXED_PARENT_EXCLUDED_SYNONYM_KEYS.has(usageKey)) {
+    extra += '&facet=taxonKey';
+  }
+  if (extra) {
+    extra += '&facetMincount=1';
+  }
+  return extra;
+}
+
+async function fetchRemainingAcceptedTaxonFacetPages(
+  baseQueryParams: string,
+  initialCounts: Array<{ name?: string; count?: number }>
+): Promise<{ countsMap: Map<number, number>; isComplete: boolean }> {
+  const countsMap = new Map<number, number>();
+  const addCounts = (items: Array<{ name?: string; count?: number }>) => {
+    for (const item of items) {
+      const k = Number(item?.name);
+      const cnt = typeof item?.count === 'number' && Number.isFinite(item.count) ? item.count : 0;
+      if (Number.isFinite(k) && k > 0 && cnt > 0 && !countsMap.has(k)) {
+        countsMap.set(k, cnt);
+      }
+    }
+  };
+
+  addCounts(initialCounts);
+  if (initialCounts.length < FACET_PAGE_LIMIT) {
+    return { countsMap, isComplete: true };
+  }
+
+  for (let pageIdx = 1; pageIdx < MAX_TAXON_FACET_PAGES; pageIdx++) {
+    try {
+      const offset = pageIdx * FACET_PAGE_LIMIT;
+      const url = `https://api.gbif.org/v1/occurrence/search?${baseQueryParams}&limit=0&facet=acceptedTaxonKey&facetLimit=${FACET_PAGE_LIMIT}&facetMincount=1&facetOffset=${offset}`;
+      const res = await fetchWithRetry(url);
+      const parsed = await readSafeJsonResponse<Record<string, any>>(res, 'GBIF ACCEPTED_TAXON_KEY Facet API');
+      if (!parsed.ok || !parsed.data) {
+        console.warn('Extra ACCEPTED_TAXON_KEY facet pagination error:', parsed.errorMessage);
+        return { countsMap, isComplete: false };
+      }
+      const facetObj = parsed.data?.facets?.find((f: { field: string }) => f.field === 'ACCEPTED_TAXON_KEY');
+      const pageCounts: Array<{ name?: string; count?: number }> = Array.isArray(facetObj?.counts)
+        ? facetObj.counts
+        : [];
+      addCounts(pageCounts);
+      if (pageCounts.length < FACET_PAGE_LIMIT) {
+        return { countsMap, isComplete: true };
+      }
+    } catch (err) {
+      console.warn('Extra ACCEPTED_TAXON_KEY facet pagination failed:', err);
+      return { countsMap, isComplete: false };
+    }
+  }
+
+  return { countsMap, isComplete: false };
+}
+
 /**
  * Belirli bir canlı türünün GBIF gözlem verilerini, yıllara ve bölgelere göre dağılımını çekme
  * @param scientificName Bilimsel ad veya Türkçe/İngilizce ad (örn: Ursus arctos, Bozayı, Lion)
@@ -3794,7 +3076,7 @@ export async function fetchSpeciesAnalysis(
     preferredCommonClean ? toTrLower(preferredCommonClean) : '',
   ].filter(Boolean);
   const variantKey = variantKeyParts.length > 0 ? `:${variantKeyParts.join('::')}` : '';
-  const cacheKey = `analysis:v3:${toTrLower(scientificName)}:${countryCode}:${startYear || ''}:${endYear || ''}:${limit}${variantKey}`;
+  const cacheKey = `analysis:v7:${toTrLower(scientificName)}:${countryCode}:${startYear || ''}:${endYear || ''}:${limit}${variantKey}`;
   const cachedAnalysis = getCached<SpeciesAnalysis>(cacheKey);
   if (cachedAnalysis) return cachedAnalysis;
 
@@ -3885,10 +3167,14 @@ export async function fetchSpeciesAnalysis(
   }
 
   // Yalnızca doğrulanmış GBIF Backbone taxonKey (usageKey) kullan
-  const taxonParam = `taxonKey=${species.usageKey}`;
+  let effectiveTaxonKey = species.usageKey;
+  let taxonParam = `taxonKey=${effectiveTaxonKey}`;
+  let subspeciesFallbackNotice: string | null = null;
+  let mixedSpeciesNotice: string | null = null;
 
   // Küresel kesilmeleri önlemek için faset limiti 1000'e çıkarıldı
-  const gbifUrl = `https://api.gbif.org/v1/occurrence/search?${taxonParam}${countryParam}${yearParam}&limit=${limit}&facet=year&facet=stateProvince&facetLimit=${FACET_PAGE_LIMIT}`;
+  const initialExtraFacets = buildMixedTaxonFacetParams(effectiveTaxonKey);
+  const gbifUrl = `https://api.gbif.org/v1/occurrence/search?${taxonParam}${countryParam}${yearParam}&limit=${limit}&facet=year&facet=stateProvince${initialExtraFacets}&facetLimit=${FACET_PAGE_LIMIT}`;
 
   let totalRecords = 0;
   let yearlyStats: YearlyStat[] = [];
@@ -3910,7 +3196,7 @@ export async function fetchSpeciesAnalysis(
     if (!parsedMain.ok || !parsedMain.data) {
       throw new Error(parsedMain.errorMessage || 'GBIF gözlem servisinden geçerli yanıt alınamadı.');
     }
-    const data = parsedMain.data;
+    let data = parsedMain.data;
 
     if (
       typeof data.count !== 'number' ||
@@ -3922,6 +3208,257 @@ export async function fetchSpeciesAnalysis(
     }
 
     totalRecords = data.count;
+
+    // Alt tür (SUBSPECIES / VARIETY / FORM) için seçili ülkede 0 kayıt dönerse ana tür (speciesKey / parentKey) üzerinden gözlem & medya yedeği uygula
+    // Ancak alt takson ve ana türün evcil/yabani statüleri kesin olarak biliniyor ve birbirinden farklıysa yedeklemeyi engelle
+    const speciesUsageKey = species.usageKey;
+    const isSubspeciesRank = ['SUBSPECIES', 'VARIETY', 'FORM'].includes((species.rank || '').toUpperCase());
+    let resolvedParentKey = species.speciesKey || species.parentKey;
+    let resolvedParentName = species.speciesName || '';
+    let parentBoundaryChecked = false;
+    let crossesDomesticWildBoundary = false;
+
+    const evaluateParentBoundary = async (): Promise<boolean> => {
+      if (parentBoundaryChecked) return crossesDomesticWildBoundary;
+      if (!resolvedParentKey || resolvedParentKey === speciesUsageKey || !resolvedParentName) {
+        const spDetail = await fetchSpeciesDetailCached(speciesUsageKey);
+        if (!resolvedParentKey || resolvedParentKey === speciesUsageKey) {
+          resolvedParentKey = spDetail?.speciesKey || spDetail?.parentKey;
+        }
+        if (!resolvedParentName && spDetail?.species) {
+          resolvedParentName = spDetail.species;
+        }
+      }
+      if (resolvedParentKey && resolvedParentKey !== speciesUsageKey && !resolvedParentName) {
+        const parentDetail = await fetchSpeciesDetailCached(resolvedParentKey);
+        resolvedParentName = parentDetail?.canonicalName || parentDetail?.scientificName || `#${resolvedParentKey}`;
+      }
+      const subDomesticStatus = isDomesticTaxonForFallback(
+        species.canonicalName || species.scientificName,
+        speciesUsageKey
+      );
+      const parentDomesticStatus = isDomesticTaxonForFallback(
+        resolvedParentName,
+        resolvedParentKey
+      );
+      crossesDomesticWildBoundary =
+        subDomesticStatus !== undefined &&
+        parentDomesticStatus !== undefined &&
+        subDomesticStatus !== parentDomesticStatus;
+      parentBoundaryChecked = true;
+      return crossesDomesticWildBoundary;
+    };
+
+    let appliedSubspeciesFallbackMeta: {
+      scopeLabel: string;
+      subRankLabel: string;
+      parentLabel: string;
+      parentKey: number;
+    } | null = null;
+
+    if (isSubspeciesRank && totalRecords === 0) {
+      const isBoundaryBlocked = await evaluateParentBoundary();
+      if (resolvedParentKey && resolvedParentKey !== speciesUsageKey) {
+        if (isBoundaryBlocked) {
+          const scopeLabel = countryCode === 'TR' ? 'Türkiye' : (countryCode || 'Tüm Dünya');
+          const parentLabel = resolvedParentName || `#${resolvedParentKey}`;
+          subspeciesFallbackNotice = `"${species.canonicalName}" için ${scopeLabel} kapsamında doğrudan 0 gözlem kaydı bulundu. Evcil ve yabani kayıtların karışmasını önlemek amacıyla üst tür (${parentLabel}, #${resolvedParentKey}) üzerinden otomatik gözlem ve medya yedeği uygulanmadı.`;
+        } else {
+          const parentTaxonParam = `taxonKey=${resolvedParentKey}`;
+          const parentExtraFacets = buildMixedTaxonFacetParams(resolvedParentKey);
+          const parentUrl = `https://api.gbif.org/v1/occurrence/search?${parentTaxonParam}${countryParam}${yearParam}&limit=${limit}&facet=year&facet=stateProvince${parentExtraFacets}&facetLimit=${FACET_PAGE_LIMIT}`;
+          const parentRes = await fetchWithRetry(parentUrl);
+          const parentParsed = await readSafeJsonResponse<Record<string, any>>(parentRes, 'GBIF Parent Species Occurrence API');
+          if (
+            parentParsed.ok &&
+            parentParsed.data &&
+            typeof parentParsed.data.count === 'number' &&
+            parentParsed.data.count > 0 &&
+            Array.isArray(parentParsed.data.results)
+          ) {
+            data = parentParsed.data;
+            totalRecords = data.count;
+            effectiveTaxonKey = resolvedParentKey;
+            taxonParam = parentTaxonParam;
+
+            if (!resolvedParentName) {
+              const parentDetail = await fetchSpeciesDetailCached(resolvedParentKey);
+              resolvedParentName = parentDetail?.canonicalName || parentDetail?.scientificName || `#${resolvedParentKey}`;
+            }
+
+            if (!species.photoUrl && resolvedParentName) {
+              const parentPhoto = await fetchVerifiedFallbackPhoto(resolvedParentName, resolvedParentKey, {
+                includeInatSynonymCheck: true,
+              });
+              if (parentPhoto?.photoUrl) {
+                species.photoUrl = parentPhoto.photoUrl;
+                species.photoAttribution = parentPhoto.photoAttribution;
+                species.photoSource = parentPhoto.photoSource;
+                if (parentPhoto.inatUrl && !species.inaturalistUrl) {
+                  species.inaturalistUrl = parentPhoto.inatUrl;
+                }
+              }
+            }
+
+            const scopeLabel = countryCode === 'TR' ? 'Türkiye' : (countryCode || 'Tüm Dünya');
+            const rankUpper = (species.rank || '').toUpperCase();
+            const subRankLabel = rankUpper === 'VARIETY' ? 'varyetesi' : rankUpper === 'FORM' ? 'formu' : 'alt türü';
+            appliedSubspeciesFallbackMeta = {
+              scopeLabel,
+              subRankLabel,
+              parentLabel: resolvedParentName,
+              parentKey: resolvedParentKey,
+            };
+            subspeciesFallbackNotice = `"${species.canonicalName}" ${subRankLabel} için ${scopeLabel} kapsamında doğrudan 0 gözlem kaydı bulunduğundan, ana tür (${resolvedParentName}, #${resolvedParentKey}) üzerinden ${totalRecords.toLocaleString('tr-TR')} gözlem ve medya yedeği gösterilmektedir.`;
+          } else if (!parentParsed.ok) {
+            const scopeLabel = countryCode === 'TR' ? 'Türkiye' : (countryCode || 'Tüm Dünya');
+            subspeciesFallbackNotice = `"${species.canonicalName}" için ${scopeLabel} kapsamında doğrudan 0 gözlem kaydı bulundu; ana tür yedeği geçici GBIF hatası nedeniyle sorgulanamadı.`;
+          }
+        }
+      }
+    }
+    if (isSubspeciesRank && !species.photoUrl) {
+      const isBoundaryBlocked = await evaluateParentBoundary();
+      if (!isBoundaryBlocked && resolvedParentKey && resolvedParentKey !== speciesUsageKey && resolvedParentName) {
+        const parentPhoto = await fetchVerifiedFallbackPhoto(resolvedParentName, resolvedParentKey, {
+          includeInatSynonymCheck: true,
+        });
+        if (parentPhoto?.photoUrl) {
+          species.photoUrl = parentPhoto.photoUrl;
+          species.photoAttribution = parentPhoto.photoAttribution;
+          species.photoSource = parentPhoto.photoSource;
+          if (parentPhoto.inatUrl && !species.inaturalistUrl) {
+            species.inaturalistUrl = parentPhoto.inatUrl;
+          }
+        }
+      }
+    }
+
+    // Madde 5B: Karışık ana türlerde karşıt evcil/yabani alt takson kayıtlarını tüm katmanlarda (toplam sayı, yıl, il, örneklem, harita) tutarlı biçimde ayır
+    const mixedNoticeParts: string[] = [];
+    if (totalRecords > 0 && MIXED_PARENT_EXCLUDED_CHILD_KEYS.has(effectiveTaxonKey)) {
+      const excludedChildKeys = MIXED_PARENT_EXCLUDED_CHILD_KEYS.get(effectiveTaxonKey)!;
+      const accFacet = data.facets?.find((f: { field: string }) => f.field === 'ACCEPTED_TAXON_KEY');
+
+      if (!accFacet || !Array.isArray(accFacet.counts)) {
+        mixedNoticeParts.push(
+          'GBIF ACCEPTED_TAXON_KEY faset yanıtı doğrulanamadığından yaklaşık çıkarma yapılmadı; veri tutarlılığı için ham taxonKey kayıtları korundu ve karşıt evcil/yabani alt takson kayıtları içeriliyor olabilir.'
+        );
+      } else {
+        const { countsMap, isComplete } = await fetchRemainingAcceptedTaxonFacetPages(
+          `${taxonParam}${countryParam}${yearParam}`,
+          accFacet.counts
+        );
+
+        if (!isComplete) {
+          mixedNoticeParts.push(
+            'GBIF ACCEPTED_TAXON_KEY faset yanıtı eksiksiz alınamadığından yaklaşık çıkarma yapılmadı; tüm analiz katmanlarında ham taxonKey kayıtları korundu ve karşıt evcil/yabani alt takson kayıtları içeriliyor olabilir.'
+          );
+        } else {
+          let accFacetSum = 0;
+          let excludedCount = 0;
+          const allowedKeys: number[] = [];
+
+          for (const [key, cnt] of countsMap.entries()) {
+            accFacetSum += cnt;
+            if (excludedChildKeys.has(key)) {
+              excludedCount += cnt;
+            } else if (cnt > 0) {
+              allowedKeys.push(key);
+            }
+          }
+
+          const nullCount = Math.max(0, totalRecords - accFacetSum);
+
+          if (excludedCount > 0 && nullCount > 0) {
+            mixedNoticeParts.push(
+              `Arşivde acceptedTaxonKey değeri bulunmayan ${nullCount.toLocaleString('tr-TR')} kayıt mevcut olduğundan veri kaybını ve katmanlar arası tutarsızlığı önlemek amacıyla çoklu acceptedTaxonKey filtresine geçilmedi; ham taxonKey veri kümesi (${excludedCount.toLocaleString('tr-TR')} karşıt evcil/yabani alt takson kaydı dahil) tüm katmanlarda korundu.`
+            );
+          } else if (excludedCount > 0 && nullCount === 0) {
+            if (allowedKeys.length === 0) {
+              totalRecords = 0;
+              data = { ...data, count: 0, results: [], facets: [] };
+              mixedNoticeParts.push(
+                `Karşıt evcil/yabani statüye sahip alt taksona ait ${excludedCount.toLocaleString('tr-TR')} kayıt filtrelendi; seçili kapsamda hedef türe ait başka kayıt kalmadı.`
+              );
+              if (appliedSubspeciesFallbackMeta) {
+                subspeciesFallbackNotice = `"${species.canonicalName}" ${appliedSubspeciesFallbackMeta.subRankLabel} için ${appliedSubspeciesFallbackMeta.scopeLabel} kapsamında doğrudan 0 gözlem kaydı bulunduğundan, ana tür (${appliedSubspeciesFallbackMeta.parentLabel}, #${appliedSubspeciesFallbackMeta.parentKey}) üzerinden karşıt statülü kayıtlar çıkarıldığında 0 gözlem kaldı.`;
+              }
+            } else if (allowedKeys.length > MAX_MULTI_ACCEPTED_TAXON_KEYS) {
+              mixedNoticeParts.push(
+                `Çoklu acceptedTaxonKey sorgusu ${allowedKeys.length} anahtar ile URL sınırını (${MAX_MULTI_ACCEPTED_TAXON_KEYS}) aştığından ham taxonKey kayıtları (${excludedCount.toLocaleString('tr-TR')} karşıt statülü alt takson kaydı dahil) korundu.`
+              );
+            } else {
+              const filteredTaxonParam = allowedKeys.map(k => `acceptedTaxonKey=${k}`).join('&');
+              const synFacetPart = MIXED_PARENT_EXCLUDED_SYNONYM_KEYS.has(effectiveTaxonKey)
+                ? '&facet=taxonKey&facetMincount=1'
+                : '';
+              const filteredUrl = `https://api.gbif.org/v1/occurrence/search?${filteredTaxonParam}${countryParam}${yearParam}&limit=${limit}&facet=year&facet=stateProvince${synFacetPart}&facetLimit=${FACET_PAGE_LIMIT}`;
+
+              try {
+                const filteredRes = await fetchWithRetry(filteredUrl);
+                const filteredParsed = await readSafeJsonResponse<Record<string, any>>(
+                  filteredRes,
+                  'GBIF Filtered AcceptedTaxon Occurrence API'
+                );
+
+                if (
+                  filteredParsed.ok &&
+                  filteredParsed.data &&
+                  typeof filteredParsed.data.count === 'number' &&
+                  Number.isFinite(filteredParsed.data.count) &&
+                  filteredParsed.data.count >= 0 &&
+                  Array.isArray(filteredParsed.data.results)
+                ) {
+                  data = filteredParsed.data;
+                  totalRecords = filteredParsed.data.count;
+                  taxonParam = filteredTaxonParam;
+                  mixedNoticeParts.push(
+                    `Karşıt evcil/yabani statüye sahip alt taksona ait ${excludedCount.toLocaleString('tr-TR')} kayıt toplam sayı, grafikler ve harita örnekleminden çıkarıldı (kalan ${totalRecords.toLocaleString('tr-TR')} kayıt).`
+                  );
+                  if (appliedSubspeciesFallbackMeta) {
+                    subspeciesFallbackNotice = `"${species.canonicalName}" ${appliedSubspeciesFallbackMeta.subRankLabel} için ${appliedSubspeciesFallbackMeta.scopeLabel} kapsamında doğrudan 0 gözlem kaydı bulunduğundan, ana tür (${appliedSubspeciesFallbackMeta.parentLabel}, #${appliedSubspeciesFallbackMeta.parentKey}) üzerinden filtrelenmiş ${totalRecords.toLocaleString('tr-TR')} gözlem ve medya yedeği gösterilmektedir.`;
+                  }
+                } else {
+                  mixedNoticeParts.push(
+                    'Karşıt evcil/yabani alt takson filtreleme sorgusu geçici API yanıtı nedeniyle tamamlanamadığından tüm katmanlarda ham taxonKey kayıtları korundu.'
+                  );
+                }
+              } catch (filteredErr) {
+                console.warn('GBIF filtered acceptedTaxonKey query failed:', filteredErr);
+                mixedNoticeParts.push(
+                  'Karşıt evcil/yabani alt takson filtreleme sorgusu sırasında hata oluştuğundan tüm katmanlarda ham taxonKey kayıtları korundu.'
+                );
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if (totalRecords > 0 && MIXED_PARENT_EXCLUDED_SYNONYM_KEYS.has(effectiveTaxonKey)) {
+      const excludedSynKeys = MIXED_PARENT_EXCLUDED_SYNONYM_KEYS.get(effectiveTaxonKey)!;
+      const taxonFacet = data.facets?.find((f: { field: string }) => f.field === 'TAXON_KEY');
+      if (taxonFacet && Array.isArray(taxonFacet.counts)) {
+        let synCount = 0;
+        for (const item of taxonFacet.counts) {
+          const k = Number(item?.name);
+          const cnt = typeof item?.count === 'number' && Number.isFinite(item.count) ? item.count : 0;
+          if (excludedSynKeys.has(k) && cnt > 0) {
+            synCount += cnt;
+          }
+        }
+        if (synCount > 0) {
+          mixedNoticeParts.push(
+            `GBIF taksonomisinde acceptedTaxonKey değeri doğrudan ana türe bağlanan evcil sinonimlere (ör. Sus domesticus / Gallus domesticus) ait ${synCount.toLocaleString('tr-TR')} kayıt GBIF sorgu katmanında ayrılamadığı için toplam sayı, yıllık/bölgesel grafikler ve harita örnekleminde yer almaya devam etmektedir.`
+          );
+        }
+      }
+    }
+
+    if (mixedNoticeParts.length > 0) {
+      mixedSpeciesNotice = mixedNoticeParts.join(' ');
+    }
 
     // Ölçeklenebilir Sayfalama: Örneklem için concurrent istekler yap (en fazla 1.200 kayıt)
     if (totalRecords > limit && fetchExtraPages) {
@@ -4096,9 +3633,13 @@ export async function fetchSpeciesAnalysis(
     let sampleMissingYear = 0;
     let sampleInvalidYear = 0;
 
+    const occurrenceIssuesByKey = new Map<number, unknown[]>();
     if (data.results && Array.isArray(data.results)) {
       occurrences = data.results.map((r: Record<string, unknown>) => {
         const occKey = Number(r.key);
+        if (Array.isArray(r.issues) && r.issues.length > 0 && Number.isFinite(occKey)) {
+          occurrenceIssuesByKey.set(occKey, r.issues);
+        }
         const rawCountry = typeof r.country === 'string' && r.country.trim() ? r.country.trim() : undefined;
         const rawCountryCode = typeof r.countryCode === 'string' && r.countryCode.trim()
           ? r.countryCode.trim().toUpperCase()
@@ -4188,9 +3729,9 @@ export async function fetchSpeciesAnalysis(
       ? 0
       : Math.max(0, totalRecords - regionFacetTotalCount);
 
-    // Haritada gösterilebilen (doğrulanmış koordinatlı ve coğrafi bağlamı tutarlı) kayıtlar
+    // Haritada gösterilebilen (doğrulanmış koordinatlı, ZERO_COORDINATE bayrağı olmayan ve coğrafi bağlamı tutarlı) kayıtlar
     const mappedRecords = occurrences.filter(o =>
-      isOccurrenceMappable(o, countryCode)
+      isOccurrenceMappable(o, countryCode, occurrenceIssuesByKey.get(o.key))
     );
 
     const downloadedRecordsCount = occurrences.length;
@@ -4218,6 +3759,26 @@ export async function fetchSpeciesAnalysis(
 
     // Kapsamlı ve dürüst veri kalitesi bildirimi
     const noticeParts: string[] = [];
+    if (subspeciesFallbackNotice) {
+      noticeParts.push(subspeciesFallbackNotice);
+    }
+    if (mixedSpeciesNotice) {
+      noticeParts.push(mixedSpeciesNotice);
+    }
+    if (totalRecords === 0 && !subspeciesFallbackNotice) {
+      const scopeLabel = countryCode === 'TR' ? 'Türkiye' : (countryCode || 'Tüm Dünya');
+      const yearScopeText = startYear && endYear
+        ? ` (${startYear}–${endYear} yılları arası)`
+        : startYear
+          ? ` (${startYear} ve sonrası)`
+          : endYear
+            ? ` (${endYear} ve öncesi)`
+            : '';
+      noticeParts.push(
+        `GBIF açık gözlem arşivinde "${species.canonicalName}" için ${scopeLabel}${yearScopeText} kapsamında 0 gözlem kaydı bulundu.` +
+        (countryCode ? ' Küresel dağılımı görmek için kapsamı "Tüm Dünya (Global)" olarak genişletebilirsiniz.' : '')
+      );
+    }
     if (totalRecords > downloadedRecordsCount) {
       noticeParts.push(
         `GBIF arşivinde toplam ${totalRecords.toLocaleString('tr-TR')} kayıt bulunmaktadır. Yıl ve il dağılımları GBIF arşiv fasetlerinden hesaplanmış; harita ve detay tablosu için en fazla ${downloadedRecordsCount.toLocaleString('tr-TR')} kayıtlık örneklem indirilmiştir (${mappedRecordsCount.toLocaleString('tr-TR')} haritalanabilir GPS, ${unmappedRecordsCount.toLocaleString('tr-TR')} koordinatsız/kapsam dışı).`
@@ -4278,7 +3839,7 @@ export async function fetchSpeciesAnalysis(
         countryName: countryCode === 'TR' ? 'Türkiye' : 'Tüm Dünya',
         startYear,
         endYear,
-        taxonKey: species.usageKey,
+        taxonKey: effectiveTaxonKey,
       },
       isArchiveFacetCalculated,
       dataQualityNotice: noticeParts.length > 0 ? noticeParts.join(' ') : undefined,
@@ -4448,7 +4009,7 @@ export function cleanProvinceName(raw?: string, countryCode = 'TR'): string {
       .replace(/\u0307/g, '')
       .replace(/[()[\]]/g, ' ')
       .replace(/[,/].*$/g, ' ')
-      .replace(/(?:^|\s)(province|ili|vilayeti|valiliği|state|region|district|municipality|merkez|turkey|türkiye)(?=\s|$)/g, ' ')
+      .replace(/(?:^|\s)(province|ili|vilayeti|valiliği|state|region|district|municipality|merkez|turkey|türkiye|tr)(?=\s|$)/g, ' ')
       .replace(/[0-9]/g, '')
       .replace(/\s+/g, ' ')
       .trim();
@@ -4519,1233 +4080,10 @@ const HIGHER_TAXON_RANKS = new Set([
 
 const SPECIES_LEVEL_RANKS = new Set(['SPECIES', 'SUBSPECIES', 'VARIETY', 'FORM']);
 
-const DOMESTIC_CANONICAL_NAMES = new Set([
-  'felis catus',
-  'canis familiaris',
-  'bos taurus',
-  'ovis aries',
-  'capra hircus',
-  'equus caballus',
-  'equus asinus',
-  'gallus gallus',
-  'anas platyrhynchos',
-  'columba livia',
-  'sus domesticus',
-]);
-
 const DEFAULT_FACET_FETCH_LIMIT = 200;
 const DISCOVERY_CONCURRENCY_LIMIT = 3;
 
-export interface TaxonGroupMemberSpec {
-  scientificName: string;
-  expectedRank?: string;
-  expectedClass?: string;
-  expectedFamily?: string;
-}
-
-export interface TaxonGroupSubgroupProfile {
-  id: string;
-  label: string;
-  description: string;
-  members: TaxonGroupMemberSpec[];
-  excludedScientificNames?: string[];
-  excludedOrderNames?: string[];
-  excludedFamilyNames?: string[];
-  excludedGenusNames?: string[];
-  excludedClassNames?: string[];
-  excludedTaxonKeys?: number[];
-  allowedCanonicalNames?: string[];
-  mergedEquivalents?: Record<string, string>;
-  genusBiologicalLabels?: Record<string, string>;
-  allowDomestic?: boolean;
-  membershipPolicyNote?: string;
-}
-
-export interface TaxonGroupProfile {
-  id: string;
-  displayName: string;
-  aliases: string[];
-  subgroups: TaxonGroupSubgroupProfile[];
-}
-
-export const TAXONOMIC_GROUP_PROFILES: TaxonGroupProfile[] = [
-  {
-    id: 'tilki',
-    displayName: 'Tilki Türleri',
-    aliases: ['tilki', 'tilkiler', 'tilki türleri', 'fox', 'foxes'],
-    subgroups: [
-      {
-        id: 'tilki-gercek',
-        label: 'Tüm Tilki Cinsleri (Vulpes ve İlgili Tilkiler)',
-        description: 'Gerçek tilkiler (Vulpes) ve yakın tilki cinslerini (Urocyon, Cerdocyon, Otocyon, Lycalopex) kapsar.',
-        members: [
-          { scientificName: 'Vulpes', expectedRank: 'GENUS', expectedFamily: 'Canidae' },
-          { scientificName: 'Urocyon', expectedRank: 'GENUS', expectedFamily: 'Canidae' },
-          { scientificName: 'Cerdocyon', expectedRank: 'GENUS', expectedFamily: 'Canidae' },
-          { scientificName: 'Otocyon', expectedRank: 'GENUS', expectedFamily: 'Canidae' },
-          { scientificName: 'Lycalopex', expectedRank: 'GENUS', expectedFamily: 'Canidae' },
-        ],
-        genusBiologicalLabels: {
-          vulpes: 'Gerçek Tilki (Vulpes)',
-          urocyon: 'Boz Tilki Cinsi (Urocyon)',
-          cerdocyon: 'Yengeç Yiyen Tilki (Cerdocyon)',
-          otocyon: 'İri Kulaklı Tilki (Otocyon)',
-          lycalopex: 'Güney Amerika Tilkisi / Zorro (Lycalopex)',
-        },
-        membershipPolicyNote: 'Yalnızca yaşayan veya doğrulanmış tilki cinsleri listelenir; doğrulanmamış tarihsel adlar belirsiz olarak işaretlenir.',
-      },
-      {
-        id: 'tilki-vulpes',
-        label: 'Gerçek Tilkiler (Vulpes)',
-        description: 'Kızıl tilki, kutup tilkisi, çöl tilkisi (fennek) ve korsak gibi Vulpes cinsi türleri.',
-        members: [
-          { scientificName: 'Vulpes', expectedRank: 'GENUS', expectedFamily: 'Canidae' },
-        ],
-        genusBiologicalLabels: {
-          vulpes: 'Gerçek Tilki (Vulpes)',
-        },
-      },
-    ],
-  },
-  {
-    id: 'kurt',
-    displayName: 'Kurt Türleri',
-    aliases: ['kurt', 'kurtlar', 'kurt türleri', 'wolf', 'wolves'],
-    subgroups: [
-      {
-        id: 'kurt-gercek',
-        label: 'Gerçek Kurtlar (Biyolojik Kurt Türleri)',
-        description: 'Bozkurt (Canis lupus), Doğu Kanada kurdu (C. lycaon), Habeş kurdu (C. simensis) ve Afrika altın kurdu (C. lupaster kompleksi). Çakallar, koyote, yeleli kurt, Asya yaban köpeği ve evcil köpek kayıtları hariçtir.',
-        members: [
-          { scientificName: 'Canis', expectedRank: 'GENUS', expectedFamily: 'Canidae' },
-        ],
-        allowedCanonicalNames: [
-          'Canis lupus',
-          'Canis lycaon',
-          'Canis simensis',
-          'Canis lupaster',
-          'Canis anthus',
-        ],
-        mergedEquivalents: {
-          'canis anthus': 'canis lupaster',
-        },
-        excludedScientificNames: [
-          'Canis aureus',
-          'Canis adustus',
-          'Canis mesomelas',
-          'Canis latrans',
-          'Canis familiaris',
-          'Cuon alpinus',
-          'Canis alopex',
-          'Canis primaevus',
-          'Canis niger',
-        ],
-        excludedTaxonKeys: [6164210, 5219200], // Canis lupus familiaris & Canis familiaris evcil köpek kayıtları Bozkurt sayacından düşülür
-        excludedOrderNames: ['Araneae'],
-        excludedFamilyNames: ['Lycosidae'],
-        genusBiologicalLabels: {
-          canis: 'Biyolojik Kurt Türü (Canis lupus / lycaon / simensis / lupaster)',
-        },
-        membershipPolicyNote: 'Yalnızca cins adına bakılarak tür kabul edilmez. Çakallar, koyote, Asya yaban köpeği (Cuon alpinus) ve evcil köpek alt türü (Canis lupus familiaris) gerçek kurtlardan ayrılmıştır.',
-      },
-      {
-        id: 'kurt-cakallar',
-        label: 'Çakallar (Altın, Çizgili ve Kara Sırtlı Çakal)',
-        description: 'Biyolojik olarak kurt değil çakal olan türler: Altın çakal (Canis aureus), Çizgili çakal (C. adustus) ve Kara sırtlı çakal (C. mesomelas).',
-        members: [
-          { scientificName: 'Canis', expectedRank: 'GENUS', expectedFamily: 'Canidae' },
-        ],
-        allowedCanonicalNames: ['Canis aureus', 'Canis adustus', 'Canis mesomelas'],
-        genusBiologicalLabels: {
-          canis: 'Çakal Türü (Kurt Değil)',
-        },
-        membershipPolicyNote: 'Canis cinsinde yer almalarına rağmen biyolojik ve yaygın ad bakımından kurt değil çakaldır.',
-      },
-      {
-        id: 'kurt-koyote',
-        label: 'Koyote / Kır Kurdu (Canis latrans)',
-        description: 'Kuzey Amerika kökenli kır kurdu / koyote (Canis latrans). Gerçek bozkurtlardan ve çakallardan ayrı değerlendirilir.',
-        members: [
-          { scientificName: 'Canis', expectedRank: 'GENUS', expectedFamily: 'Canidae' },
-        ],
-        allowedCanonicalNames: ['Canis latrans'],
-        genusBiologicalLabels: {
-          canis: 'Koyote / Kır Kurdu (Canis latrans)',
-        },
-        membershipPolicyNote: 'Türkçede yaygın olarak kır kurdu adıyla anılsa da biyolojik olarak koyote (prairie wolf) ayrı bir alt grup olarak sunulur.',
-      },
-      {
-        id: 'kurt-yeleli',
-        label: 'Yeleli Kurt (Chrysocyon brachyurus)',
-        description: 'Güney Amerika savanlarına özgü Chrysocyon cinsinin tek yaşayan türü; gerçek kurtlardan (Canis) evrimsel olarak ayrıdır.',
-        members: [
-          { scientificName: 'Chrysocyon', expectedRank: 'GENUS', expectedFamily: 'Canidae' },
-        ],
-        allowedCanonicalNames: ['Chrysocyon brachyurus'],
-        genusBiologicalLabels: {
-          chrysocyon: 'Yeleli Kurt (Chrysocyon — Güney Amerika Canid)',
-        },
-        membershipPolicyNote: 'Yaygın adı kurt olsa da Canis cinsi gerçek kurtlarla aynı alt grupta gösterilmez.',
-      },
-    ],
-  },
-  {
-    id: 'ayi',
-    displayName: 'Ayı Türleri',
-    aliases: ['ayı', 'ayılar', 'ayı türleri', 'bear', 'bears'],
-    subgroups: [
-      {
-        id: 'ayi-ursidae',
-        label: 'Tüm Ayıgiller (Ursidae)',
-        description: 'Bozayı, kutup ayısı, Amerikan kara ayısı, Asya kara ayısı, dev panda ve diğer yaşayan Ursidae türleri.',
-        members: [
-          { scientificName: 'Ursidae', expectedRank: 'FAMILY', expectedClass: 'Mammalia' },
-        ],
-        genusBiologicalLabels: {
-          ursus: 'Ursus Cinsi Ayı',
-          tremarctos: 'And Ayısı (Tremarctos)',
-          melursus: 'Tembel Ayı (Melursus)',
-          helarctos: 'Güneş Ayısı (Helarctos)',
-          ailuropoda: 'Dev Panda (Ailuropoda — Ursidae)',
-        },
-        membershipPolicyNote: 'Fosil türler (ör. Ursus spelaeus) hariç tutulur; yaşayan statüsü doğrulanamayan tarihsel kayıtlar (ör. Ursus ingressus) belirsiz/tarihsel olarak işaretlenir.',
-      },
-      {
-        id: 'ayi-ursus',
-        label: 'Bozayı, Kutup & Kara Ayılar (Ursus)',
-        description: 'Bozayı (Ursus arctos), kutup ayısı (U. maritimus), Amerikan kara ayısı (U. americanus) ve Asya kara ayısı (U. thibetanus).',
-        members: [
-          { scientificName: 'Ursus', expectedRank: 'GENUS', expectedClass: 'Mammalia' },
-        ],
-        genusBiologicalLabels: {
-          ursus: 'Gerçek Ursus Ayısı',
-        },
-      },
-      {
-        id: 'ayi-panda',
-        label: 'Dev Panda (Ailuropoda)',
-        description: 'Ayıgiller (Ursidae) familyasının bambu ile beslenen özelleşmiş cinsi: Dev Panda (Ailuropoda melanoleuca).',
-        members: [
-          { scientificName: 'Ailuropoda', expectedRank: 'GENUS', expectedClass: 'Mammalia' },
-        ],
-        genusBiologicalLabels: {
-          ailuropoda: 'Dev Panda (Ailuropoda — Ursidae)',
-        },
-      },
-      {
-        id: 'ayi-tropikal-and',
-        label: 'And, Güneş & Tembel Ayıları (Tremarctos, Helarctos, Melursus)',
-        description: 'Gözlüklü And ayısı (Tremarctos ornatus), Malaya güneş ayısı (Helarctos malayanus) ve Tembel ayı (Melursus ursinus).',
-        members: [
-          { scientificName: 'Tremarctos', expectedRank: 'GENUS', expectedClass: 'Mammalia' },
-          { scientificName: 'Helarctos', expectedRank: 'GENUS', expectedClass: 'Mammalia' },
-          { scientificName: 'Melursus', expectedRank: 'GENUS', expectedClass: 'Mammalia' },
-        ],
-        genusBiologicalLabels: {
-          tremarctos: 'And Ayısı (Tremarctos)',
-          helarctos: 'Güneş Ayısı (Helarctos)',
-          melursus: 'Tembel Ayı (Melursus)',
-        },
-      },
-    ],
-  },
-  {
-    id: 'panda',
-    displayName: 'Panda Türleri (Dev Panda & Kızıl Panda)',
-    aliases: ['panda', 'pandalar', 'panda türleri', 'pandas'],
-    subgroups: [
-      {
-        id: 'panda-tumu',
-        label: 'Tüm Pandalar (Dev Panda & Kızıl Panda)',
-        description: 'Gerçek memeli panda türleri: Ayıgiller (Ursidae) familyasından Dev Panda (Ailuropoda melanoleuca) ve Ailuridae familyasından Kızıl Panda (Ailurus fulgens).',
-        members: [
-          { scientificName: 'Ailuropoda', expectedRank: 'GENUS', expectedClass: 'Mammalia' },
-          { scientificName: 'Ailurus', expectedRank: 'GENUS', expectedClass: 'Mammalia' },
-        ],
-        allowedCanonicalNames: ['Ailuropoda melanoleuca', 'Ailurus fulgens'],
-        excludedClassNames: ['Gastropoda'],
-        genusBiologicalLabels: {
-          ailuropoda: 'Dev Panda (Ailuropoda melanoleuca — Ursidae)',
-          ailurus: 'Kızıl Panda (Ailurus fulgens — Ailuridae)',
-        },
-        membershipPolicyNote: 'Yalnızca yaşayan gerçek memeli panda türleri (Dev Panda ve Kızıl Panda) sunulur; yaygın ad benzerliği taşıyan ilgisiz taksonlar (ör. Hedleyella kara salyangozları) kapsam dışıdır.',
-      },
-      {
-        id: 'panda-dev',
-        label: 'Dev Panda (Ailuropoda)',
-        description: 'Ayıgiller (Ursidae) familyasının Çin\'e özgü bambu ile beslenen türü: Dev Panda (Ailuropoda melanoleuca).',
-        members: [
-          { scientificName: 'Ailuropoda', expectedRank: 'GENUS', expectedClass: 'Mammalia' },
-        ],
-        allowedCanonicalNames: ['Ailuropoda melanoleuca'],
-        genusBiologicalLabels: {
-          ailuropoda: 'Dev Panda (Ailuropoda melanoleuca — Ursidae)',
-        },
-      },
-      {
-        id: 'panda-kizil',
-        label: 'Kızıl Panda (Ailurus)',
-        description: 'Doğu Himalayalar ve Güneybatı Çin\'e özgü Ailuridae familyasının Kızıl Panda (Ailurus fulgens) türü.',
-        members: [
-          { scientificName: 'Ailurus', expectedRank: 'GENUS', expectedClass: 'Mammalia' },
-        ],
-        allowedCanonicalNames: ['Ailurus fulgens'],
-        genusBiologicalLabels: {
-          ailurus: 'Kızıl Panda (Ailurus fulgens — Ailuridae)',
-        },
-      },
-    ],
-  },
-  {
-    id: 'kartal',
-    displayName: 'Kartal Türleri',
-    aliases: ['kartal', 'kartallar', 'kartal türleri', 'eagle', 'eagles'],
-    subgroups: [
-      {
-        id: 'kartal-gercek',
-        label: 'Gerçek & Tepeli Kartallar (Aquila, Clanga kompleksi, Hieraaetus, Harpia vb.)',
-        description: 'Gerçek kartallar (Aquila / Clanga kompleksi, Hieraaetus), tropikal orman/tepeli kartallar (Harpia, Pithecophaga, Morphnus, Harpyopsis) ve atmaca kartalları (Spizaetus, Nisaetus). Şahin, atmaca, akbaba, çaylak, balık kartalı ve yılan kartalları hariçtir.',
-        members: [
-          { scientificName: 'Aquila', expectedRank: 'GENUS', expectedClass: 'Aves' },
-          { scientificName: 'Hieraaetus', expectedRank: 'GENUS', expectedClass: 'Aves' },
-          { scientificName: 'Lophaetus', expectedRank: 'GENUS', expectedClass: 'Aves' },
-          { scientificName: 'Polemaetus', expectedRank: 'GENUS', expectedClass: 'Aves' },
-          { scientificName: 'Stephanoaetus', expectedRank: 'GENUS', expectedClass: 'Aves' },
-          { scientificName: 'Ictinaetus', expectedRank: 'GENUS', expectedClass: 'Aves' },
-          { scientificName: 'Spizaetus', expectedRank: 'GENUS', expectedClass: 'Aves' },
-          { scientificName: 'Nisaetus', expectedRank: 'GENUS', expectedClass: 'Aves' },
-          { scientificName: 'Harpia', expectedRank: 'GENUS', expectedClass: 'Aves' },
-          { scientificName: 'Pithecophaga', expectedRank: 'GENUS', expectedClass: 'Aves' },
-          { scientificName: 'Morphnus', expectedRank: 'GENUS', expectedClass: 'Aves' },
-          { scientificName: 'Harpyopsis', expectedRank: 'GENUS', expectedClass: 'Aves' },
-        ],
-        excludedGenusNames: ['Buteo', 'Accipiter', 'Gyps', 'Milvus', 'Circus', 'Pandion', 'Circaetus', 'Terathopius', 'Haliaeetus', 'Icthyophaga'],
-        genusBiologicalLabels: {
-          aquila: 'Gerçek Kartal (Aquila / Aquilinae)',
-          hieraaetus: 'Cüce / Gerçek Kartal (Hieraaetus)',
-          lophaetus: 'Sorguçlu Kartal (Lophaetus)',
-          polemaetus: 'Dövüşken Kartal (Polemaetus)',
-          stephanoaetus: 'Taçlı Kartal (Stephanoaetus)',
-          ictinaetus: 'Kara Kartal (Ictinaetus)',
-          spizaetus: 'Atmaca Kartalı (Spizaetus)',
-          nisaetus: 'Atmaca Kartalı (Nisaetus)',
-          harpia: 'Harpi Kartalı (Harpiinae)',
-          pithecophaga: 'Filipin Kartalı (Pithecophaga)',
-          morphnus: 'Tepeli Orman Kartalı (Morphnus)',
-          harpyopsis: 'Papua Kartalı (Harpyopsis)',
-        },
-        membershipPolicyNote: 'Clanga (Büyük/Küçük Orman Kartalı) GBIF Backbone içinde Aquila altında yer alır. Şahin (Buteo), atmaca (Accipiter), akbaba (Gyps), çaylak (Milvus), delice (Circus), balık kartalı ve yılan kartalları karıştırılmaz.',
-      },
-      {
-        id: 'kartal-deniz',
-        label: 'Deniz & Balıkçı Kartalları (Haliaeetus / Icthyophaga)',
-        description: 'Ak kuyruklu kartal, kel kartal ve deniz/balıkçı kartalı cinsleri (Haliaeetus, Icthyophaga).',
-        members: [
-          { scientificName: 'Haliaeetus', expectedRank: 'GENUS', expectedClass: 'Aves' },
-          { scientificName: 'Icthyophaga', expectedRank: 'GENUS', expectedClass: 'Aves' },
-        ],
-        genusBiologicalLabels: {
-          haliaeetus: 'Deniz Kartalı (Haliaeetus)',
-          icthyophaga: 'Balıkçı Kartal (Icthyophaga)',
-        },
-        membershipPolicyNote: 'Deniz ve balıkçı kartalları (Haliaeetinae) gerçek kara kartallarından (Aquilinae) ayrı alt grupta sunulur.',
-      },
-      {
-        id: 'kartal-yilan',
-        label: 'Yılan Kartalları & Cambaz Kartal (Circaetus / Terathopius)',
-        description: 'Yılan kartalları (Circaetus) ve ayrı bir Circaetinae türü olan Cambaz Kartal / Bateleur (Terathopius ecaudatus).',
-        members: [
-          { scientificName: 'Circaetus', expectedRank: 'GENUS', expectedClass: 'Aves' },
-          { scientificName: 'Terathopius', expectedRank: 'GENUS', expectedClass: 'Aves' },
-        ],
-        genusBiologicalLabels: {
-          circaetus: 'Yılan Kartalı (Circaetus — Circaetinae)',
-          terathopius: 'Cambaz Kartal / Bateleur (Terathopius ecaudatus — gerçek kartal değil)',
-        },
-        membershipPolicyNote: 'Circaetus türleri yılan kartalıdır; Terathopius ecaudatus ise gerçek Aquila kartalı olarak etiketlenmez, kendi yaygın adı (Cambaz Kartal / Bateleur) ile tanımlanır.',
-      },
-      {
-        id: 'kartal-balik',
-        label: 'Balık Kartalı (Pandion — Pandionidae)',
-        description: 'Accipitridae dışındaki ayrı Pandionidae familyasına ait balık kartalı (Osprey) türleri.',
-        members: [
-          { scientificName: 'Pandion', expectedRank: 'GENUS', expectedClass: 'Aves' },
-        ],
-        genusBiologicalLabels: {
-          pandion: 'Balık Kartalı / Osprey (Pandionidae familyası)',
-        },
-        membershipPolicyNote: 'Biyolojik olarak Accipitridae kartallarından ayrı Pandionidae familyasında yer alır.',
-      },
-    ],
-  },
-  {
-    id: 'geyik',
-    displayName: 'Geyik Türleri',
-    aliases: ['geyik', 'geyikler', 'geyik türleri', 'deer'],
-    subgroups: [
-      {
-        id: 'geyik-cervidae',
-        label: 'Geyikgiller (Cervidae)',
-        description: 'Kızıl geyik, alageyik, karaca, sığın, ren geyiği ve ak kuyruklu geyik türleri.',
-        members: [
-          { scientificName: 'Cervidae', expectedRank: 'FAMILY', expectedClass: 'Mammalia' },
-        ],
-        membershipPolicyNote: 'Yaşayan Cervidae türleri esas alınır; fosil cins/türler (ör. Megaceroides, Dicrocerus) varsayılan görünümde filtrelenir, belirsiz kayıtlar işaretlenir.',
-      },
-    ],
-  },
-  {
-    id: 'kaplumbaga',
-    displayName: 'Kaplumbağa Türleri',
-    aliases: ['kaplumbağa', 'kaplumbağalar', 'kaplumbağa türleri', 'turtle', 'turtles', 'tortoise', 'tortoises'],
-    subgroups: [
-      {
-        id: 'kaplumbaga-tumu',
-        label: 'Tüm Kaplumbağalar (Testudines)',
-        description: 'Kara, deniz ve tatlı su kaplumbağalarının tamamını kapsar.',
-        members: [
-          { scientificName: 'Testudines', expectedRank: 'CLASS' },
-        ],
-      },
-      {
-        id: 'kaplumbaga-kara',
-        label: 'Kara Kaplumbağaları (Testudinidae)',
-        description: 'Adi tosbağa (Testudo graeca), Trakya tosbağası ve diğer kara kaplumbağası türleri.',
-        members: [
-          { scientificName: 'Testudinidae', expectedRank: 'FAMILY' },
-        ],
-        genusBiologicalLabels: {
-          testudo: 'Kara Kaplumbağası (Testudinidae)',
-        },
-      },
-      {
-        id: 'kaplumbaga-deniz',
-        label: 'Deniz Kaplumbağaları (Cheloniidae & Dermochelyidae)',
-        description: 'Caretta caretta, Yeşil deniz kaplumbağası (Chelonia mydas) ve Deri sırtlı deniz kaplumbağası.',
-        members: [
-          { scientificName: 'Cheloniidae', expectedRank: 'FAMILY' },
-          { scientificName: 'Dermochelyidae', expectedRank: 'FAMILY' },
-        ],
-        membershipPolicyNote: 'Kretase/Eosen fosil deniz kaplumbağaları (ör. Toxochelys, Tasbacka, Eosphargis) varsayılan görünümde filtrelenir.',
-      },
-      {
-        id: 'kaplumbaga-tatlisu',
-        label: 'Tatlı Su & Bataklık Kaplumbağaları',
-        description: 'Çizgili kaplumbağa (Mauremys), benekli kaplumbağa (Emys), Fırat kaplumbağası (Rafetus/Trionychidae) ve doğrulanmış tüm tatlı su familyaları.',
-        members: [
-          { scientificName: 'Geoemydidae', expectedRank: 'FAMILY' },
-          { scientificName: 'Emydidae', expectedRank: 'FAMILY' },
-          { scientificName: 'Trionychidae', expectedRank: 'FAMILY' },
-          { scientificName: 'Pelomedusidae', expectedRank: 'FAMILY' },
-          { scientificName: 'Chelidae', expectedRank: 'FAMILY' },
-          { scientificName: 'Kinosternidae', expectedRank: 'FAMILY' },
-          { scientificName: 'Chelydridae', expectedRank: 'FAMILY' },
-          { scientificName: 'Podocnemididae', expectedRank: 'FAMILY' },
-          { scientificName: 'Carettochelyidae', expectedRank: 'FAMILY' },
-          { scientificName: 'Platysternidae', expectedRank: 'FAMILY' },
-          { scientificName: 'Dermatemydidae', expectedRank: 'FAMILY' },
-        ],
-      },
-    ],
-  },
-  {
-    id: 'kedi',
-    displayName: 'Kedi Türleri (Yabani & Evcil Ayrımı)',
-    aliases: ['kedi', 'kediler', 'yabani kedi', 'yabani kediler', 'kedi türleri', 'cat', 'cats', 'wildcat', 'wildcats', 'wild cat', 'wild cats', 'felid', 'felids'],
-    subgroups: [
-      {
-        id: 'kedi-yabani',
-        label: 'Yabani Kediler (Evcil Kedi Hariç)',
-        description: 'Yaban kedisi, saz kedisi, karakulak, vaşak, leopar, kaplan, aslan, çita ve tüm yabani Felidae türleri (Felis catus hariç).',
-        members: [
-          { scientificName: 'Felidae', expectedRank: 'FAMILY', expectedClass: 'Mammalia' },
-        ],
-        excludedScientificNames: ['Felis catus'],
-        allowDomestic: false,
-        membershipPolicyNote: 'Evcil kedi (Felis catus) yabani kedi listelerinden çıkarılmış ve ayrı bir alt gruba ayrılmıştır.',
-      },
-      {
-        id: 'kedi-kucuk',
-        label: 'Küçük & Orta Boy Yabani Kediler',
-        description: 'Yaban kedisi (Felis silvestris), saz kedisi, vaşak, karakulak, ocelot (Leopardus), pars kedisi (Prionailurus), serval (Leptailurus), Asya altın kedisi (Catopuma), mermer kedisi (Pardofelis) ve jaguarundi (Puma yagouaroundi).',
-        members: [
-          { scientificName: 'Felis', expectedRank: 'GENUS', expectedFamily: 'Felidae' },
-          { scientificName: 'Lynx', expectedRank: 'GENUS', expectedFamily: 'Felidae' },
-          { scientificName: 'Caracal', expectedRank: 'GENUS', expectedFamily: 'Felidae' },
-          { scientificName: 'Leopardus', expectedRank: 'GENUS', expectedFamily: 'Felidae' },
-          { scientificName: 'Prionailurus', expectedRank: 'GENUS', expectedFamily: 'Felidae' },
-          { scientificName: 'Leptailurus', expectedRank: 'GENUS', expectedFamily: 'Felidae' },
-          { scientificName: 'Catopuma', expectedRank: 'GENUS', expectedFamily: 'Felidae' },
-          { scientificName: 'Pardofelis', expectedRank: 'GENUS', expectedFamily: 'Felidae' },
-          { scientificName: 'Profelis', expectedRank: 'GENUS', expectedFamily: 'Felidae' },
-          { scientificName: 'Puma', expectedRank: 'GENUS', expectedFamily: 'Felidae' },
-        ],
-        excludedScientificNames: ['Felis catus', 'Puma concolor'],
-        allowDomestic: false,
-        genusBiologicalLabels: {
-          felis: 'Küçük Yaban Kedisi (Felis)',
-          lynx: 'Vaşak (Lynx)',
-          caracal: 'Karakulak (Caracal)',
-          leopardus: 'Neotropikal Küçük/Orta Yaban Kedisi (Leopardus)',
-          prionailurus: 'Asya Küçük Yaban Kedisi (Prionailurus)',
-          leptailurus: 'Serval (Leptailurus)',
-          catopuma: 'Katopuma (Catopuma)',
-          pardofelis: 'Mermer Kedisi (Pardofelis)',
-          profelis: 'Afrika Altın Kedisi (Profelis)',
-          puma: 'Jaguarundi — Küçük/Orta Yaban Kedisi (Puma yagouaroundi)',
-        },
-        membershipPolicyNote: 'Evcil kedi (Felis catus) ve büyük kedi Puma concolor hariç tutulmuştur; Puma yagouaroundi (jaguarundi) büyük kedi değil küçük/orta boy yabani kedi olarak burada sunulur.',
-      },
-      {
-        id: 'kedi-buyuk',
-        label: 'Büyük Kediler (Panthera, Uncia, Neofelis, Acinonyx, Puma concolor)',
-        description: 'Aslan, kaplan, leopar, jaguar, kar leoparı (Uncia uncia), bulutlu leoparlar (Neofelis), çita (Acinonyx) ve puma (Puma concolor). Jaguarundi (Puma yagouaroundi) hariçtir.',
-        members: [
-          { scientificName: 'Panthera', expectedRank: 'GENUS', expectedFamily: 'Felidae' },
-          { scientificName: 'Uncia', expectedRank: 'GENUS', expectedFamily: 'Felidae' },
-          { scientificName: 'Neofelis', expectedRank: 'GENUS', expectedFamily: 'Felidae' },
-          { scientificName: 'Acinonyx', expectedRank: 'GENUS', expectedFamily: 'Felidae' },
-          { scientificName: 'Puma', expectedRank: 'GENUS', expectedFamily: 'Felidae' },
-        ],
-        excludedScientificNames: ['Puma yagouaroundi'],
-        allowDomestic: false,
-        genusBiologicalLabels: {
-          panthera: 'Büyük Kedi (Panthera)',
-          uncia: 'Kar Leoparı — Büyük Kedi (Uncia)',
-          neofelis: 'Bulutlu Leopar — Büyük Kedi (Neofelis)',
-          acinonyx: 'Çita — Büyük Kedi (Acinonyx)',
-          puma: 'Puma / Dağ Aslanı — Büyük Kedi (Puma concolor)',
-        },
-        membershipPolicyNote: 'Kar leoparı (Uncia uncia) ve bulutlu leoparlar (Neofelis) dahil edilmiş, jaguarundi (Puma yagouaroundi) büyük kedilerden çıkarılmıştır.',
-      },
-      {
-        id: 'kedi-evcil',
-        label: 'Evcil Kedi (Felis catus)',
-        description: 'Yalnızca evcilleştirilmiş evcil kedi türünü (Felis catus) yabani kedilerden ayrı olarak gösterir.',
-        members: [
-          { scientificName: 'Felis', expectedRank: 'GENUS', expectedFamily: 'Felidae' },
-        ],
-        allowedCanonicalNames: ['Felis catus'],
-        allowDomestic: true,
-        genusBiologicalLabels: {
-          felis: 'Evcil Kedi (Domesticated)',
-        },
-        membershipPolicyNote: 'Evcil kedi yabani Felidae türleriyle karıştırılmaz.',
-      },
-    ],
-  },
-  {
-    id: 'balina',
-    displayName: 'Balina Türleri',
-    aliases: ['balina', 'balinalar', 'balina türleri', 'whale', 'whales'],
-    subgroups: [
-      {
-        id: 'balina-buyuk',
-        label: 'Balinalar (Çubuklu & Büyük Dişli Balinalar)',
-        description: 'Kambur, oluklu, mavi, ispermeçet ve gagalı balina familyalarını içerir (Rhincodon typus balina köpekbalığı kesinlikle hariçtir).',
-        members: [
-          { scientificName: 'Balaenidae', expectedRank: 'FAMILY', expectedClass: 'Mammalia' },
-          { scientificName: 'Balaenopteridae', expectedRank: 'FAMILY', expectedClass: 'Mammalia' },
-          { scientificName: 'Eschrichtiidae', expectedRank: 'FAMILY', expectedClass: 'Mammalia' },
-          { scientificName: 'Cetotheriidae', expectedRank: 'FAMILY', expectedClass: 'Mammalia' },
-          { scientificName: 'Physeteridae', expectedRank: 'FAMILY', expectedClass: 'Mammalia' },
-          { scientificName: 'Kogiidae', expectedRank: 'FAMILY', expectedClass: 'Mammalia' },
-          { scientificName: 'Ziphiidae', expectedRank: 'FAMILY', expectedClass: 'Mammalia' },
-          { scientificName: 'Monodontidae', expectedRank: 'FAMILY', expectedClass: 'Mammalia' },
-        ],
-        excludedScientificNames: ['Rhincodon typus'],
-        excludedClassNames: ['Elasmobranchii', 'Actinopterygii'],
-      },
-      {
-        id: 'balina-mysticeti',
-        label: 'Çubuklu (Dişsiz) Balinalar',
-        description: 'Mavi balina, oluklu balina, kambur balina ve gerçek balina familyaları.',
-        members: [
-          { scientificName: 'Balaenidae', expectedRank: 'FAMILY', expectedClass: 'Mammalia' },
-          { scientificName: 'Balaenopteridae', expectedRank: 'FAMILY', expectedClass: 'Mammalia' },
-          { scientificName: 'Eschrichtiidae', expectedRank: 'FAMILY', expectedClass: 'Mammalia' },
-          { scientificName: 'Cetotheriidae', expectedRank: 'FAMILY', expectedClass: 'Mammalia' },
-        ],
-        excludedScientificNames: ['Rhincodon typus'],
-        excludedClassNames: ['Elasmobranchii', 'Actinopterygii'],
-      },
-      {
-        id: 'balina-cetacea',
-        label: 'Tüm Deniz Memelileri (Cetacea Takımı)',
-        description: 'Balinalar ile birlikte yunus ve mutur türlerini de içeren Cetacea takımı.',
-        members: [
-          { scientificName: 'Cetacea', expectedRank: 'ORDER', expectedClass: 'Mammalia' },
-        ],
-        excludedScientificNames: ['Rhincodon typus'],
-        excludedClassNames: ['Elasmobranchii', 'Actinopterygii'],
-      },
-    ],
-  },
-  {
-    id: 'kopek-baligi',
-    displayName: 'Köpek Balığı Türleri',
-    aliases: ['köpek balığı', 'köpekbalığı', 'köpek balıkları', 'köpekbalıkları', 'kopek baligi', 'kopekbaligi', 'shark', 'sharks'],
-    subgroups: [
-      {
-        id: 'kopek-baligi-tumu',
-        label: 'Tüm Köpek Balıkları (8 Takım — Vatozlar Hariç)',
-        description: 'Yalnızca gerçek köpek balığı takımlarını içerir; vatoz ve tırpana takımları (Rajiformes, Myliobatiformes, Torpediniformes, Rhinopristiformes) hariçtir.',
-        members: [
-          { scientificName: 'Carcharhiniformes', expectedRank: 'ORDER', expectedClass: 'Elasmobranchii' },
-          { scientificName: 'Lamniformes', expectedRank: 'ORDER', expectedClass: 'Elasmobranchii' },
-          { scientificName: 'Squaliformes', expectedRank: 'ORDER', expectedClass: 'Elasmobranchii' },
-          { scientificName: 'Orectolobiformes', expectedRank: 'ORDER', expectedClass: 'Elasmobranchii' },
-          { scientificName: 'Hexanchiformes', expectedRank: 'ORDER', expectedClass: 'Elasmobranchii' },
-          { scientificName: 'Heterodontiformes', expectedRank: 'ORDER', expectedClass: 'Elasmobranchii' },
-          { scientificName: 'Pristiophoriformes', expectedRank: 'ORDER', expectedClass: 'Elasmobranchii' },
-          { scientificName: 'Squatiniformes', expectedRank: 'ORDER', expectedClass: 'Elasmobranchii' },
-        ],
-        excludedOrderNames: ['Rajiformes', 'Myliobatiformes', 'Torpediniformes', 'Rhinopristiformes'],
-      },
-      {
-        id: 'kopek-baligi-yuzey',
-        label: 'Yüzey, Resif & Büyük Avcı Köpek Balıkları',
-        description: 'Büyük beyaz, mako, mavi köpek balığı, çekiç başlılar ve balina köpek balığı (Carcharhiniformes, Lamniformes, Orectolobiformes).',
-        members: [
-          { scientificName: 'Carcharhiniformes', expectedRank: 'ORDER', expectedClass: 'Elasmobranchii' },
-          { scientificName: 'Lamniformes', expectedRank: 'ORDER', expectedClass: 'Elasmobranchii' },
-          { scientificName: 'Orectolobiformes', expectedRank: 'ORDER', expectedClass: 'Elasmobranchii' },
-        ],
-        excludedOrderNames: ['Rajiformes', 'Myliobatiformes', 'Torpediniformes', 'Rhinopristiformes'],
-      },
-      {
-        id: 'kopek-baligi-derinsu',
-        label: 'Camgözler, Melek & Derin Su Köpek Balıkları',
-        description: 'Mahmuzlu camgözler, boz camgözler ve keler (melek) köpek balıkları.',
-        members: [
-          { scientificName: 'Squaliformes', expectedRank: 'ORDER', expectedClass: 'Elasmobranchii' },
-          { scientificName: 'Hexanchiformes', expectedRank: 'ORDER', expectedClass: 'Elasmobranchii' },
-          { scientificName: 'Squatiniformes', expectedRank: 'ORDER', expectedClass: 'Elasmobranchii' },
-          { scientificName: 'Heterodontiformes', expectedRank: 'ORDER', expectedClass: 'Elasmobranchii' },
-          { scientificName: 'Pristiophoriformes', expectedRank: 'ORDER', expectedClass: 'Elasmobranchii' },
-        ],
-        excludedOrderNames: ['Rajiformes', 'Myliobatiformes', 'Torpediniformes', 'Rhinopristiformes'],
-      },
-    ],
-  },
-  {
-    id: 'balik',
-    displayName: 'Balık Türleri (Kemikli, Kıkırdaklı & Çenesiz Balıklar)',
-    aliases: ['balık', 'balıklar', 'balık türleri', 'balık türü', 'fish', 'fishes', 'actinopterygii', 'osteichthyes', 'teleostei', 'chondrichthyes'],
-    subgroups: [
-      {
-        id: 'balik-tumu',
-        label: 'Tüm Balık Grupları (Kemikli & Kıkırdaklı Balıklar)',
-        description: 'GBIF Backbone üzerindeki kemikli balık takımları (Perciformes, Cypriniformes, Salmoniformes, Clupeiformes vb.) ile kıkırdaklı ve çenesiz balıkları bir arada listeler.',
-        members: [
-          { scientificName: 'Perciformes', expectedRank: 'ORDER' },
-          { scientificName: 'Cypriniformes', expectedRank: 'ORDER' },
-          { scientificName: 'Salmoniformes', expectedRank: 'ORDER' },
-          { scientificName: 'Siluriformes', expectedRank: 'ORDER' },
-          { scientificName: 'Clupeiformes', expectedRank: 'ORDER' },
-          { scientificName: 'Gadiformes', expectedRank: 'ORDER' },
-          { scientificName: 'Pleuronectiformes', expectedRank: 'ORDER' },
-          { scientificName: 'Scorpaeniformes', expectedRank: 'ORDER' },
-          { scientificName: 'Syngnathiformes', expectedRank: 'ORDER' },
-          { scientificName: 'Tetraodontiformes', expectedRank: 'ORDER' },
-          { scientificName: 'Anguilliformes', expectedRank: 'ORDER' },
-          { scientificName: 'Cyprinodontiformes', expectedRank: 'ORDER' },
-          { scientificName: 'Mugiliformes', expectedRank: 'ORDER' },
-          { scientificName: 'Beloniformes', expectedRank: 'ORDER' },
-          { scientificName: 'Atheriniformes', expectedRank: 'ORDER' },
-          { scientificName: 'Esociformes', expectedRank: 'ORDER' },
-          { scientificName: 'Acipenseriformes', expectedRank: 'ORDER' },
-          { scientificName: 'Elasmobranchii', expectedRank: 'CLASS' },
-          { scientificName: 'Holocephali', expectedRank: 'CLASS' },
-          { scientificName: 'Petromyzonti', expectedRank: 'CLASS' },
-          { scientificName: 'Myxini', expectedRank: 'CLASS' },
-        ],
-        membershipPolicyNote: 'GBIF Backbone kemikli balıkları doğrudan Chordata altında takım (Order) düzeyinde sınıflandırır; balık kartalı (Aves) veya balinalar (Mammalia) kesinlikle dahil edilmez.',
-      },
-      {
-        id: 'balik-tatlisu',
-        label: 'Tatlı Su & Akarsu Balıkları (Sazan, Alabalık, Yayın, Turna)',
-        description: 'Cypriniformes, Salmoniformes, Siluriformes, Esociformes, Cyprinodontiformes ve Characiformes takımları.',
-        members: [
-          { scientificName: 'Cypriniformes', expectedRank: 'ORDER' },
-          { scientificName: 'Salmoniformes', expectedRank: 'ORDER' },
-          { scientificName: 'Siluriformes', expectedRank: 'ORDER' },
-          { scientificName: 'Esociformes', expectedRank: 'ORDER' },
-          { scientificName: 'Cyprinodontiformes', expectedRank: 'ORDER' },
-          { scientificName: 'Characiformes', expectedRank: 'ORDER' },
-          { scientificName: 'Osteoglossiformes', expectedRank: 'ORDER' },
-        ],
-      },
-      {
-        id: 'balik-deniz-kemikli',
-        label: 'Deniz Kemikli Balıkları (Levrek, Hamsi, Mezgit, Dil, Denizatı)',
-        description: 'Perciformes, Clupeiformes, Gadiformes, Pleuronectiformes, Scorpaeniformes, Mugiliformes, Syngnathiformes ve Tetraodontiformes.',
-        members: [
-          { scientificName: 'Perciformes', expectedRank: 'ORDER' },
-          { scientificName: 'Clupeiformes', expectedRank: 'ORDER' },
-          { scientificName: 'Gadiformes', expectedRank: 'ORDER' },
-          { scientificName: 'Pleuronectiformes', expectedRank: 'ORDER' },
-          { scientificName: 'Scorpaeniformes', expectedRank: 'ORDER' },
-          { scientificName: 'Mugiliformes', expectedRank: 'ORDER' },
-          { scientificName: 'Syngnathiformes', expectedRank: 'ORDER' },
-          { scientificName: 'Tetraodontiformes', expectedRank: 'ORDER' },
-          { scientificName: 'Anguilliformes', expectedRank: 'ORDER' },
-          { scientificName: 'Beloniformes', expectedRank: 'ORDER' },
-          { scientificName: 'Beryciformes', expectedRank: 'ORDER' },
-          { scientificName: 'Lophiiformes', expectedRank: 'ORDER' },
-        ],
-      },
-      {
-        id: 'balik-kikirdak',
-        label: 'Kıkırdaklı Balıklar (Köpek Balıkları, Vatozlar & Deniz Kedileri)',
-        description: 'Elasmobranchii ve Holocephali sınıfları.',
-        members: [
-          { scientificName: 'Elasmobranchii', expectedRank: 'CLASS' },
-          { scientificName: 'Holocephali', expectedRank: 'CLASS' },
-        ],
-      },
-      {
-        id: 'balik-cenesiz-kadim',
-        label: 'Mersin Balıkları, Çenesizler & Akciğerli Balıklar',
-        description: 'Acipenseriformes, Petromyzonti (dokuzgözler), Myxini (mukus balıkları), Dipneusti ve Coelacanthi.',
-        members: [
-          { scientificName: 'Acipenseriformes', expectedRank: 'ORDER' },
-          { scientificName: 'Petromyzonti', expectedRank: 'CLASS' },
-          { scientificName: 'Myxini', expectedRank: 'CLASS' },
-          { scientificName: 'Dipneusti', expectedRank: 'CLASS' },
-          { scientificName: 'Coelacanthi', expectedRank: 'CLASS' },
-        ],
-      },
-    ],
-  },
-  {
-    id: 'surungen',
-    displayName: 'Sürüngen Türleri',
-    aliases: ['sürüngen', 'sürüngenler', 'sürüngen türleri', 'reptile', 'reptiles', 'reptilia'],
-    subgroups: [
-      {
-        id: 'surungen-tumu',
-        label: 'Tüm Sürüngenler (Pullular, Kaplumbağalar, Timsahlar)',
-        description: 'Squamata (kertenkele & yılanlar), Testudines (kaplumbağalar), Crocodylia (timsahlar) ve Sphenodontia sınıfları.',
-        members: [
-          { scientificName: 'Squamata', expectedRank: 'CLASS' },
-          { scientificName: 'Testudines', expectedRank: 'CLASS' },
-          { scientificName: 'Crocodylia', expectedRank: 'CLASS' },
-          { scientificName: 'Sphenodontia', expectedRank: 'CLASS' },
-        ],
-      },
-      {
-        id: 'surungen-squamata',
-        label: 'Kertenkeleler & Yılanlar (Squamata)',
-        description: 'Pullular sınıfı altındaki tüm kertenkele ve yılan türleri.',
-        members: [{ scientificName: 'Squamata', expectedRank: 'CLASS' }],
-      },
-      {
-        id: 'surungen-testudines',
-        label: 'Kaplumbağalar (Testudines)',
-        description: 'Kara, deniz ve tatlı su kaplumbağaları.',
-        members: [{ scientificName: 'Testudines', expectedRank: 'CLASS' }],
-      },
-      {
-        id: 'surungen-crocodylia',
-        label: 'Timsahlar & Alligatörler (Crocodylia)',
-        description: 'Gerçek timsahlar, alligatörler, kaymanlar ve gavyaller.',
-        members: [{ scientificName: 'Crocodylia', expectedRank: 'CLASS' }],
-      },
-      {
-        id: 'surungen-sphenodontia',
-        label: 'Tuatara (Sphenodontia)',
-        description: 'Yeni Zelanda kökenli yaşayan kadim sürüngen takımı.',
-        members: [{ scientificName: 'Sphenodontia', expectedRank: 'CLASS' }],
-      },
-    ],
-  },
-  {
-    id: 'yilan',
-    displayName: 'Yılan Türleri',
-    aliases: ['yılan', 'yılanlar', 'yılan türleri', 'snake', 'snakes', 'serpentes'],
-    subgroups: [
-      {
-        id: 'yilan-tumu',
-        label: 'Tüm Yılan Familyaları',
-        description: 'Su ve kırbaç yılanları (Colubridae, Natricidae), engerekler (Viperidae), kobralar (Elapidae), boa & pitonlar ve kör yılanlar.',
-        members: [
-          { scientificName: 'Colubridae', expectedRank: 'FAMILY', expectedClass: 'Squamata' },
-          { scientificName: 'Viperidae', expectedRank: 'FAMILY', expectedClass: 'Squamata' },
-          { scientificName: 'Elapidae', expectedRank: 'FAMILY', expectedClass: 'Squamata' },
-          { scientificName: 'Boidae', expectedRank: 'FAMILY', expectedClass: 'Squamata' },
-          { scientificName: 'Pythonidae', expectedRank: 'FAMILY', expectedClass: 'Squamata' },
-          { scientificName: 'Natricidae', expectedRank: 'FAMILY' },
-          { scientificName: 'Lamprophiidae', expectedRank: 'FAMILY' },
-          { scientificName: 'Psammophiidae', expectedRank: 'FAMILY' },
-          { scientificName: 'Dipsadidae', expectedRank: 'FAMILY' },
-          { scientificName: 'Homalopsidae', expectedRank: 'FAMILY' },
-          { scientificName: 'Typhlopidae', expectedRank: 'FAMILY', expectedClass: 'Squamata' },
-          { scientificName: 'Leptotyphlopidae', expectedRank: 'FAMILY', expectedClass: 'Squamata' },
-          { scientificName: 'Acrochordidae', expectedRank: 'FAMILY', expectedClass: 'Squamata' },
-          { scientificName: 'Atractaspididae', expectedRank: 'FAMILY', expectedClass: 'Squamata' },
-        ],
-      },
-      {
-        id: 'yilan-colubridae',
-        label: 'Su, Kırbaç & Kara Yılanları (Colubridae, Natricidae, Psammophiidae)',
-        description: 'Zehirsiz veya yarı zehirli kırbaç yılanları, su yılanları ve çöl yılanları.',
-        members: [
-          { scientificName: 'Colubridae', expectedRank: 'FAMILY', expectedClass: 'Squamata' },
-          { scientificName: 'Natricidae', expectedRank: 'FAMILY' },
-          { scientificName: 'Psammophiidae', expectedRank: 'FAMILY' },
-          { scientificName: 'Lamprophiidae', expectedRank: 'FAMILY' },
-          { scientificName: 'Dipsadidae', expectedRank: 'FAMILY' },
-        ],
-      },
-      {
-        id: 'yilan-viperidae',
-        label: 'Engerekler & Çıngıraklı Yılanlar (Viperidae)',
-        description: 'Koca engerek, Kafkas engereği, boynuzlu engerek ve çıngıraklı yılanlar.',
-        members: [{ scientificName: 'Viperidae', expectedRank: 'FAMILY', expectedClass: 'Squamata' }],
-      },
-      {
-        id: 'yilan-elapidae',
-        label: 'Kobralar, Mambalar & Mercan Yılanları (Elapidae)',
-        description: 'Nörotoksik zehirli Elapidae familyası ve deniz yılanları.',
-        members: [{ scientificName: 'Elapidae', expectedRank: 'FAMILY', expectedClass: 'Squamata' }],
-      },
-      {
-        id: 'yilan-boidae',
-        label: 'Boa & Piton Yılanları (Boidae, Pythonidae)',
-        description: 'Mahmuzlu yılanlar (Eryx / Boidae) ve pitonlar (Pythonidae).',
-        members: [
-          { scientificName: 'Boidae', expectedRank: 'FAMILY', expectedClass: 'Squamata' },
-          { scientificName: 'Pythonidae', expectedRank: 'FAMILY', expectedClass: 'Squamata' },
-        ],
-      },
-      {
-        id: 'yilan-kor',
-        label: 'Kör Yılanlar (Typhlopidae, Leptotyphlopidae)',
-        description: 'Toprak altında yaşayan küçük kör yılan familyaları.',
-        members: [
-          { scientificName: 'Typhlopidae', expectedRank: 'FAMILY', expectedClass: 'Squamata' },
-          { scientificName: 'Leptotyphlopidae', expectedRank: 'FAMILY', expectedClass: 'Squamata' },
-        ],
-      },
-    ],
-  },
-  {
-    id: 'kertenkele',
-    displayName: 'Kertenkele Türleri',
-    aliases: ['kertenkele', 'kertenkeleler', 'kertenkele türleri', 'lizard', 'lizards'],
-    subgroups: [
-      {
-        id: 'kertenkele-tumu',
-        label: 'Tüm Kertenkele Familyaları',
-        description: 'Asıl kertenkeleler (Lacertidae), agamalar, gekolar, bukalemunlar, skinkler, varanlar ve iguanalar.',
-        members: [
-          { scientificName: 'Lacertidae', expectedRank: 'FAMILY', expectedClass: 'Squamata' },
-          { scientificName: 'Agamidae', expectedRank: 'FAMILY', expectedClass: 'Squamata' },
-          { scientificName: 'Gekkonidae', expectedRank: 'FAMILY', expectedClass: 'Squamata' },
-          { scientificName: 'Phyllodactylidae', expectedRank: 'FAMILY', expectedClass: 'Squamata' },
-          { scientificName: 'Sphaerodactylidae', expectedRank: 'FAMILY', expectedClass: 'Squamata' },
-          { scientificName: 'Scincidae', expectedRank: 'FAMILY', expectedClass: 'Squamata' },
-          { scientificName: 'Chamaeleonidae', expectedRank: 'FAMILY', expectedClass: 'Squamata' },
-          { scientificName: 'Anguidae', expectedRank: 'FAMILY', expectedClass: 'Squamata' },
-          { scientificName: 'Varanidae', expectedRank: 'FAMILY', expectedClass: 'Squamata' },
-          { scientificName: 'Iguanidae', expectedRank: 'FAMILY', expectedClass: 'Squamata' },
-          { scientificName: 'Dactyloidae', expectedRank: 'FAMILY', expectedClass: 'Squamata' },
-        ],
-      },
-      {
-        id: 'kertenkele-lacertidae',
-        label: 'Asıl Kertenkeleler (Lacertidae)',
-        description: 'Yeşil kertenkele, duvar kertenkelesi ve Anadolu dağ kertenkeleleri.',
-        members: [{ scientificName: 'Lacertidae', expectedRank: 'FAMILY', expectedClass: 'Squamata' }],
-      },
-      {
-        id: 'kertenkele-geko',
-        label: 'Gekolar (Gekkonidae, Phyllodactylidae, Sphaerodactylidae)',
-        description: 'Süleymancık, yarımparmaklı geko ve gececi geko türleri.',
-        members: [
-          { scientificName: 'Gekkonidae', expectedRank: 'FAMILY', expectedClass: 'Squamata' },
-          { scientificName: 'Phyllodactylidae', expectedRank: 'FAMILY', expectedClass: 'Squamata' },
-          { scientificName: 'Sphaerodactylidae', expectedRank: 'FAMILY', expectedClass: 'Squamata' },
-        ],
-      },
-      {
-        id: 'kertenkele-agama',
-        label: 'Agamalar & İguanalar (Agamidae, Iguanidae, Dactyloidae)',
-        description: 'Dikenli keler (Stellagama), kırkbenek ve iguanalar.',
-        members: [
-          { scientificName: 'Agamidae', expectedRank: 'FAMILY', expectedClass: 'Squamata' },
-          { scientificName: 'Iguanidae', expectedRank: 'FAMILY', expectedClass: 'Squamata' },
-          { scientificName: 'Dactyloidae', expectedRank: 'FAMILY', expectedClass: 'Squamata' },
-        ],
-      },
-      {
-        id: 'kertenkele-bukalemun-skink',
-        label: 'Bukalemun, Skink & Körkertenkeleler',
-        description: 'Chamaeleonidae, Scincidae ve Anguidae familyaları.',
-        members: [
-          { scientificName: 'Chamaeleonidae', expectedRank: 'FAMILY', expectedClass: 'Squamata' },
-          { scientificName: 'Scincidae', expectedRank: 'FAMILY', expectedClass: 'Squamata' },
-          { scientificName: 'Anguidae', expectedRank: 'FAMILY', expectedClass: 'Squamata' },
-        ],
-      },
-      {
-        id: 'kertenkele-varan',
-        label: 'Varangiller / Dev Kertenkeleler (Varanidae)',
-        description: 'Çöl varanı (Varanus griseus) ve Komodo ejderi dahil Varanidae familyası.',
-        members: [{ scientificName: 'Varanidae', expectedRank: 'FAMILY', expectedClass: 'Squamata' }],
-      },
-    ],
-  },
-  {
-    id: 'baykus',
-    displayName: 'Baykuş Türleri',
-    aliases: ['baykuş', 'baykuşlar', 'baykuş türleri', 'owl', 'owls', 'strigiformes'],
-    subgroups: [
-      {
-        id: 'baykus-tumu',
-        label: 'Tüm Baykuşlar (Strigiformes)',
-        description: 'Gerçek baykuşlar (Strigidae) ve peçeli baykuşları (Tytonidae) kapsayan baykuş takımı.',
-        members: [{ scientificName: 'Strigiformes', expectedRank: 'ORDER', expectedClass: 'Aves' }],
-      },
-      {
-        id: 'baykus-strigidae',
-        label: 'Gerçek Baykuşlar (Strigidae)',
-        description: 'Puhu (Bubo bubo), kukumav (Athene noctua), kulaklı orman baykuşu ve ishak kuşu türleri.',
-        members: [{ scientificName: 'Strigidae', expectedRank: 'FAMILY', expectedClass: 'Aves' }],
-      },
-      {
-        id: 'baykus-tytonidae',
-        label: 'Peçeli Baykuşlar (Tytonidae)',
-        description: 'Kalp yüzlü peçeli baykuş (Tyto alba) ve yakın türler.',
-        members: [{ scientificName: 'Tytonidae', expectedRank: 'FAMILY', expectedClass: 'Aves' }],
-      },
-    ],
-  },
-  {
-    id: 'yunus',
-    displayName: 'Yunus Türleri',
-    aliases: ['yunus', 'yunuslar', 'yunus türleri', 'dolphin', 'dolphins', 'delphinidae'],
-    subgroups: [
-      {
-        id: 'yunus-okyanus',
-        label: 'Okyanus & Deniz Yunusları (Delphinidae)',
-        description: 'Afalina / Şişeburunlu yunus (Tursiops truncatus), Tırtak (Delphinus delphis), Çizgili yunus ve Orka.',
-        members: [{ scientificName: 'Delphinidae', expectedRank: 'FAMILY', expectedClass: 'Mammalia' }],
-      },
-      {
-        id: 'yunus-nehir',
-        label: 'Nehir Yunusları (Iniidae, Platanistidae, Pontoporiidae)',
-        description: 'Amazon, Ganj/İndus ve La Plata tatlı su yunusları.',
-        members: [
-          { scientificName: 'Iniidae', expectedRank: 'FAMILY', expectedClass: 'Mammalia' },
-          { scientificName: 'Platanistidae', expectedRank: 'FAMILY', expectedClass: 'Mammalia' },
-          { scientificName: 'Pontoporiidae', expectedRank: 'FAMILY', expectedClass: 'Mammalia' },
-        ],
-      },
-      {
-        id: 'yunus-mutur',
-        label: 'Muturlar (Phocoenidae)',
-        description: 'Karadeniz ve kuzey denizlerinde yaşayan küçük dişli balinalar (Phocoena phocoena).',
-        members: [{ scientificName: 'Phocoenidae', expectedRank: 'FAMILY', expectedClass: 'Mammalia' }],
-      },
-    ],
-  },
-  {
-    id: 'amfibi',
-    displayName: 'Amfibi / İki Yaşamlı Türleri',
-    aliases: ['amfibi', 'amfibiler', 'iki yaşamlı', 'iki yaşamlılar', 'amphibian', 'amphibians', 'amphibia'],
-    subgroups: [
-      {
-        id: 'amfibi-tumu',
-        label: 'Tüm Amfibiler (Amphibia)',
-        description: 'Kurbağalar, semenderler ve ayaksız amfibilerin tamamı.',
-        members: [{ scientificName: 'Amphibia', expectedRank: 'CLASS' }],
-      },
-      {
-        id: 'amfibi-anura',
-        label: 'Kurbağalar & Kara Kurbağaları (Anura)',
-        description: 'Kuyruksuz amfibiler (ova kurbağası, ağaç kurbağası, siğilli kurbağa, Toros kurbağası).',
-        members: [{ scientificName: 'Anura', expectedRank: 'ORDER', expectedClass: 'Amphibia' }],
-      },
-      {
-        id: 'amfibi-caudata',
-        label: 'Semenderler & Kuyruklu Amfibiler (Caudata)',
-        description: 'Lekeli semender, Kafkas semenderi, Likya semenderi ve taraklı semenderler.',
-        members: [{ scientificName: 'Caudata', expectedRank: 'ORDER', expectedClass: 'Amphibia' }],
-      },
-      {
-        id: 'amfibi-gymnophiona',
-        label: 'Ayaksız Amfibiler / Sesilyalar (Gymnophiona)',
-        description: 'Tropikal toprak altı ayaksız amfibi takımı.',
-        members: [{ scientificName: 'Gymnophiona', expectedRank: 'ORDER', expectedClass: 'Amphibia' }],
-      },
-    ],
-  },
-  {
-    id: 'fil',
-    displayName: 'Fil Türleri (Elephantidae)',
-    aliases: ['fil', 'filler', 'fil türleri', 'elephant', 'elephants', 'elephantidae'],
-    subgroups: [
-      {
-        id: 'fil-tumu',
-        label: 'Tüm Filler (Elephantidae — Afrika & Asya)',
-        description: 'Yaşayan Afrika savan fili (Loxodonta africana), Afrika orman fili (L. cyclotis) ve Asya fili (Elephas maximus) türlerini kapsar. Fosil mamut/Palaeoloxodon kayıtları yalnızca fosil filtresi açıldığında gösterilir.',
-        members: [{ scientificName: 'Elephantidae', expectedRank: 'FAMILY', expectedClass: 'Mammalia' }],
-        genusBiologicalLabels: {
-          loxodonta: 'Afrika Fili (Loxodonta — Elephantidae)',
-          elephas: 'Asya Fili (Elephas — Elephantidae)',
-        },
-        membershipPolicyNote: 'Varsayılan görünümde yalnızca yaşayan Elephantidae türleri listelenir; soyu tükenmiş fosil filler (Palaeoloxodon, Mammuthus) yalnızca fosil filtresi etkinleştirildiğinde gösterilir.',
-      },
-      {
-        id: 'fil-afrika',
-        label: 'Afrika Filleri (Loxodonta)',
-        description: 'Afrika savan fili (Loxodonta africana) ve Afrika orman fili (Loxodonta cyclotis).',
-        members: [{ scientificName: 'Loxodonta', expectedRank: 'GENUS', expectedFamily: 'Elephantidae' }],
-        genusBiologicalLabels: {
-          loxodonta: 'Afrika Fili (Loxodonta)',
-        },
-      },
-      {
-        id: 'fil-asya',
-        label: 'Asya Fili (Elephas)',
-        description: 'Asya ve Hindistan ekosistemlerine özgü Elephas maximus ve yakın taksonlar.',
-        members: [{ scientificName: 'Elephas', expectedRank: 'GENUS', expectedFamily: 'Elephantidae' }],
-        genusBiologicalLabels: {
-          elephas: 'Asya Fili (Elephas)',
-        },
-      },
-    ],
-  },
-  {
-    id: 'bukalemun',
-    displayName: 'Bukalemun Türleri (Chamaeleonidae)',
-    aliases: ['bukalemun', 'bukalemunlar', 'bukalemun türleri', 'chameleon', 'chameleons', 'chamaeleonidae'],
-    subgroups: [
-      {
-        id: 'bukalemun-tumu',
-        label: 'Tüm Bukalemunlar (Chamaeleonidae)',
-        description: 'Bayağı bukalemun (Chamaeleo chamaeleon), peçeli bukalemun, panter bukalemun (Furcifer), Madagaskar yaprak bukalemunları (Brookesia) ve tüm Chamaeleonidae familyası.',
-        members: [{ scientificName: 'Chamaeleonidae', expectedRank: 'FAMILY', expectedClass: 'Squamata' }],
-      },
-      {
-        id: 'bukalemun-chamaeleo',
-        label: 'Akdeniz & Afrika Bukalemunları (Chamaeleo & Trioceros)',
-        description: 'Türkiye ve Akdeniz havzasında da yaşayan Chamaeleo ile boynuzlu Trioceros cinsleri.',
-        members: [
-          { scientificName: 'Chamaeleo', expectedRank: 'GENUS', expectedFamily: 'Chamaeleonidae' },
-          { scientificName: 'Trioceros', expectedRank: 'GENUS', expectedFamily: 'Chamaeleonidae' },
-        ],
-      },
-      {
-        id: 'bukalemun-madagaskar',
-        label: 'Madagaskar & Cüce Bukalemunlar (Furcifer, Calumma, Brookesia, Bradypodion)',
-        description: 'Panter bukalemun (Furcifer), Calumma, yaprak bukalemunu (Brookesia) ve güney Afrika cüce bukalemunları.',
-        members: [
-          { scientificName: 'Furcifer', expectedRank: 'GENUS', expectedFamily: 'Chamaeleonidae' },
-          { scientificName: 'Calumma', expectedRank: 'GENUS', expectedFamily: 'Chamaeleonidae' },
-          { scientificName: 'Brookesia', expectedRank: 'GENUS', expectedFamily: 'Chamaeleonidae' },
-          { scientificName: 'Bradypodion', expectedRank: 'GENUS', expectedFamily: 'Chamaeleonidae' },
-        ],
-      },
-    ],
-  },
-  {
-    id: 'deniz-yildizi',
-    displayName: 'Deniz Yıldızı Türleri (Asteroidea)',
-    aliases: ['deniz yıldızı', 'deniz yıldızları', 'deniz yıldızı türleri', 'starfish', 'sea star', 'sea stars', 'asteroidea'],
-    subgroups: [
-      {
-        id: 'deniz-yildizi-tumu',
-        label: 'Tüm Deniz Yıldızları (Asteroidea)',
-        description: 'Derisidikenliler şubesindeki tüm yaşayan deniz yıldızı takımlarını ve familyalarını kapsar.',
-        members: [{ scientificName: 'Asteroidea', expectedRank: 'CLASS' }],
-      },
-      {
-        id: 'deniz-yildizi-valvatida',
-        label: 'Yastık & Mercan Deniz Yıldızları (Valvatida)',
-        description: 'Akdeniz ve mercan resiflerinde yaygın yastık yıldızı (Asterina), dikenli taç deniz yıldızı vb.',
-        members: [{ scientificName: 'Valvatida', expectedRank: 'ORDER', expectedClass: 'Asteroidea' }],
-      },
-      {
-        id: 'deniz-yildizi-forcipulatida',
-        label: 'Kıskaçlı Deniz Yıldızları (Forcipulatida)',
-        description: 'Bayağı deniz yıldızı (Asterias rubens), Marthasterias glacialis ve kıyı deniz yıldızları.',
-        members: [{ scientificName: 'Forcipulatida', expectedRank: 'ORDER', expectedClass: 'Asteroidea' }],
-      },
-      {
-        id: 'deniz-yildizi-paxillosida',
-        label: 'Kum & Taraklı Deniz Yıldızları (Paxillosida)',
-        description: 'Kumluk deniz tabanında yaşayan Astropecten ve Luidia deniz yıldızları.',
-        members: [{ scientificName: 'Paxillosida', expectedRank: 'ORDER', expectedClass: 'Asteroidea' }],
-      },
-      {
-        id: 'deniz-yildizi-diger',
-        label: 'Dikenli & Derin Deniz Yıldızları (Spinulosida, Velatida, Brisingida)',
-        description: 'Echinasteridae, Solasteridae ve derin deniz kol yıldızları.',
-        members: [
-          { scientificName: 'Spinulosida', expectedRank: 'ORDER', expectedClass: 'Asteroidea' },
-          { scientificName: 'Velatida', expectedRank: 'ORDER', expectedClass: 'Asteroidea' },
-          { scientificName: 'Brisingida', expectedRank: 'ORDER', expectedClass: 'Asteroidea' },
-        ],
-      },
-    ],
-  },
-  {
-    id: 'deniz-kestanesi',
-    displayName: 'Deniz Kestanesi Türleri (Echinoidea)',
-    aliases: ['deniz kestanesi', 'deniz kestaneleri', 'deniz kestanesi türleri', 'sea urchin', 'sea urchins', 'echinoidea'],
-    subgroups: [
-      {
-        id: 'deniz-kestanesi-tumu',
-        label: 'Tüm Deniz Kestaneleri (Echinoidea)',
-        description: 'Akdeniz mor ve siyah deniz kestaneleri, kalem kestaneleri ve kum dolarları dahil Echinoidea sınıfı.',
-        members: [{ scientificName: 'Echinoidea', expectedRank: 'CLASS' }],
-      },
-      {
-        id: 'deniz-kestanesi-camarodonta',
-        label: 'Kıyı & Kaya Deniz Kestaneleri (Camarodonta & Arbacioida)',
-        description: 'Paracentrotus lividus, Arbacia lixula ve Echinus türleri.',
-        members: [
-          { scientificName: 'Camarodonta', expectedRank: 'ORDER', expectedClass: 'Echinoidea' },
-          { scientificName: 'Arbacioida', expectedRank: 'ORDER', expectedClass: 'Echinoidea' },
-        ],
-      },
-      {
-        id: 'deniz-kestanesi-uzun-dikenli',
-        label: 'Uzun Dikenli & Kalem Kestaneleri (Diadematoida & Cidaroida)',
-        description: 'Centrostephanus longispinus, Diadema ve ilkel kalem dikenli deniz kestaneleri.',
-        members: [
-          { scientificName: 'Diadematoida', expectedRank: 'ORDER', expectedClass: 'Echinoidea' },
-          { scientificName: 'Cidaroida', expectedRank: 'ORDER', expectedClass: 'Echinoidea' },
-        ],
-      },
-      {
-        id: 'deniz-kestanesi-duz',
-        label: 'Kalp Kestaneleri & Kum Dolarları (Spatangoida & Clypeasteroida)',
-        description: 'Kumluk tabanda yaşayan yassı kum dolarları ve düzensiz deniz kestaneleri.',
-        members: [
-          { scientificName: 'Spatangoida', expectedRank: 'ORDER', expectedClass: 'Echinoidea' },
-          { scientificName: 'Clypeasteroida', expectedRank: 'ORDER', expectedClass: 'Echinoidea' },
-        ],
-      },
-    ],
-  },
-  {
-    id: 'suluk',
-    displayName: 'Sülük Türleri (Hirudinea / Clitellata)',
-    aliases: ['sülük', 'sülükler', 'sülük türleri', 'leech', 'leeches'],
-    subgroups: [
-      {
-        id: 'suluk-tumu',
-        label: 'Tüm Sülükler (Arhynchobdellida & Rhynchobdellida)',
-        description: 'Tıbbi sülükler (Hirudinidae), yabani sülükler (Haemopidae, Erpobdellidae) ve tatlı su/deniz hortumlu sülükleri (Glossiphoniidae, Piscicolidae). Sülükayaklı kabuklular (Cirripedia) hariçtir.',
-        members: [
-          { scientificName: 'Arhynchobdellida', expectedRank: 'ORDER', expectedClass: 'Clitellata' },
-          { scientificName: 'Rhynchobdellida', expectedRank: 'ORDER', expectedClass: 'Clitellata' },
-        ],
-        excludedClassNames: ['Hexanauplia', 'Thecostraca'],
-      },
-      {
-        id: 'suluk-arhynchobdellida',
-        label: 'Tıbbi & Yabani Sülükler (Arhynchobdellida)',
-        description: 'Hirudo medicinalis, Hirudo verbana, Haemopis ve Erpobdella sülük familyaları.',
-        members: [{ scientificName: 'Arhynchobdellida', expectedRank: 'ORDER', expectedClass: 'Clitellata' }],
-      },
-      {
-        id: 'suluk-rhynchobdellida',
-        label: 'Hortumlu & Balık Sülükleri (Rhynchobdellida)',
-        description: 'Glossiphoniidae (yassı tatlı su sülükleri) ve Piscicolidae (balık sülükleri).',
-        members: [{ scientificName: 'Rhynchobdellida', expectedRank: 'ORDER', expectedClass: 'Clitellata' }],
-      },
-    ],
-  },
-  {
-    id: 'zebra',
-    displayName: 'Zebra Türleri (Equus)',
-    aliases: ['zebra', 'zebralar', 'zebra türleri', 'zebras'],
-    subgroups: [
-      {
-        id: 'zebra-tumu',
-        label: 'Tüm Zebra Türleri (Ova, Dağ & Grevy Zebraları)',
-        description: 'Yaşayan üç biyolojik zebra türünü birlikte keşfedin: Ova zebrası (Equus quagga), Dağ zebrası (Equus zebra) ve Grevy zebrası (Equus grevyi).',
-        members: [
-          { scientificName: 'Equus', expectedRank: 'GENUS', expectedClass: 'Mammalia' },
-        ],
-        allowedCanonicalNames: ['Equus quagga', 'Equus zebra', 'Equus grevyi'],
-        genusBiologicalLabels: {
-          equus: 'Zebra Türü (Equus — Equidae)',
-        },
-        membershipPolicyNote: 'Yalnızca yaşayan üç biyolojik zebra türü (Equus quagga, Equus zebra ve Equus grevyi) listelenir; at (Equus caballus) ve eşek (Equus asinus) türleri kapsam dışıdır.',
-      },
-      {
-        id: 'zebra-ova',
-        label: 'Ova Zebrası (Equus quagga)',
-        description: 'Doğu ve Güney Afrika savanlarında yaşayan Bayağı / Ova Zebrası (Equus quagga).',
-        members: [{ scientificName: 'Equus', expectedRank: 'GENUS', expectedClass: 'Mammalia' }],
-        allowedCanonicalNames: ['Equus quagga'],
-        genusBiologicalLabels: { equus: 'Ova Zebrası (Equus quagga)' },
-      },
-      {
-        id: 'zebra-dag',
-        label: 'Dağ Zebrası (Equus zebra)',
-        description: 'Güneybatı Afrika dağlık ve kayalık alanlarına özgü Dağ Zebrası (Equus zebra).',
-        members: [{ scientificName: 'Equus', expectedRank: 'GENUS', expectedClass: 'Mammalia' }],
-        allowedCanonicalNames: ['Equus zebra'],
-        genusBiologicalLabels: { equus: 'Dağ Zebrası (Equus zebra)' },
-      },
-      {
-        id: 'zebra-grevy',
-        label: 'Grevy Zebrası (Equus grevyi)',
-        description: 'Kenya ve Etiyopya yarı kurak savanlarında yaşayan, tehlike altındaki en iri zebra türü (Equus grevyi).',
-        members: [{ scientificName: 'Equus', expectedRank: 'GENUS', expectedClass: 'Mammalia' }],
-        allowedCanonicalNames: ['Equus grevyi'],
-        genusBiologicalLabels: { equus: 'Grevy Zebrası (Equus grevyi)' },
-      },
-    ],
-  },
-  {
-    id: 'at-sinegi',
-    displayName: 'At Sineği Türleri (Tabanidae)',
-    aliases: ['at sineği', 'at sinekleri', 'at sineği türleri', 'horsefly', 'horseflies', 'horse fly', 'horse flies', 'tabanidae'],
-    subgroups: [
-      {
-        id: 'at-sinegi-tabanus',
-        label: 'Gerçek At Sinekleri (Tabanus Cinsi)',
-        description: 'Sığır ve at sineği olarak bilinen Tabanus cinsine ait gerçek at sineği türleri.',
-        members: [{ scientificName: 'Tabanus', expectedRank: 'GENUS', expectedClass: 'Insecta' }],
-        genusBiologicalLabels: { tabanus: 'Gerçek At Sineği (Tabanus — Tabanidae)' },
-      },
-      {
-        id: 'at-sinegi-tumu',
-        label: 'Tüm At Sineğigiller (Tabanidae Familyası)',
-        description: 'Tabanus, Chrysops ve Haematopota dahil tüm Tabanidae at/geyik sineği türleri.',
-        members: [{ scientificName: 'Tabanidae', expectedRank: 'FAMILY', expectedClass: 'Insecta' }],
-      },
-    ],
-  },
-];
-
-const GROUP_PROFILE_INDEX = (() => {
-  const exactMap = new Map<string, TaxonGroupProfile>();
-  const foldedMap = new Map<string, TaxonGroupProfile>();
-  for (const profile of TAXONOMIC_GROUP_PROFILES) {
-    for (const alias of profile.aliases) {
-      exactMap.set(toTrLower(alias), profile);
-      foldedMap.set(foldTurkishChars(alias), profile);
-    }
-  }
-  return { exactMap, foldedMap };
-})();
-
-function lookupTaxonGroupProfile(query: string): TaxonGroupProfile | null {
-  const lower = toTrLower(query);
-  const direct = GROUP_PROFILE_INDEX.exactMap.get(lower);
-  if (direct) return direct;
-  const folded = foldTurkishChars(query);
-  return GROUP_PROFILE_INDEX.foldedMap.get(folded) || null;
-}
+// Takson grubu profilleri ve indeksleri ./taxonomyRegistry içinden içe aktarılır.
 
 /**
  * Sınırlı paralellik ile Promise çalıştırıcı (GBIF hız ve bağlantı sınırlarını korur)
@@ -5807,7 +4145,7 @@ export async function verifyHigherTaxonWithGbifBackbone(
   expectedFamily?: string
 ): Promise<VerifiedHigherTaxonResult> {
   const cleanName = normalizeSearchQuery(scientificName);
-  const cacheKey = `higher-taxon:v1:${cleanName.toLowerCase()}:${expectedRank || ''}:${expectedClass || ''}:${expectedFamily || ''}`;
+  const cacheKey = `higher-taxon:v6:${cleanName.toLowerCase()}:${expectedRank || ''}:${expectedClass || ''}:${expectedFamily || ''}`;
   const cached = getCached<VerifiedHigherTaxonResult>(cacheKey);
   if (cached && cached.status !== 'ERROR') return cached;
 
@@ -6163,90 +4501,7 @@ async function resolveProfileToTaxonGroups(
   return { groups, unresolvedGroups, hasApiError, apiErrorMessage };
 }
 
-const GENERAL_GROUP_PRIORITY_ALIASES = new Set(
-  [
-    'hayvan', 'hayvanlar', 'animal', 'animals', 'animalia',
-    'memeli', 'memeliler', 'mammal', 'mammals',
-    'kuş', 'kuşlar', 'bird', 'birds',
-    'sürüngen', 'sürüngenler', 'reptile', 'reptiles',
-    'amfibi', 'amfibiler', 'iki yaşamlı', 'iki yaşamlılar', 'amphibian', 'amphibians',
-    'balık', 'balıklar', 'fish', 'fishes',
-    'böcek', 'böcekler', 'insect', 'insects',
-    'kelebek', 'kelebekler', 'butterfly', 'butterflies', 'güve', 'moth', 'moths',
-    'örümcek', 'örümcekler', 'spider', 'spiders',
-    'yılan', 'yılanlar', 'snake', 'snakes',
-    'kertenkele', 'kertenkeleler', 'lizard', 'lizards',
-    'kurbağa', 'kurbağalar', 'frog', 'frogs', 'toad', 'toads',
-    'semender', 'semenderler', 'salamander', 'salamanders', 'newt',
-    'baykuş', 'baykuşlar', 'owl', 'owls',
-    'papağan', 'papağanlar', 'parrot', 'parrots',
-    'penguen', 'penguenler', 'penguin', 'penguins',
-    'yunus', 'yunuslar', 'dolphin', 'dolphins',
-    'şahin', 'şahinler', 'buzzard', 'hawk', 'hawks',
-    'doğan', 'doğanlar', 'falcon', 'falcons',
-    'akbaba', 'akbabalar', 'vulture', 'vultures',
-    'pelikan', 'pelikanlar', 'pelican', 'pelicans',
-    'turna', 'turnalar', 'crane', 'cranes',
-    'leylek', 'leylekler', 'stork', 'storks',
-    'flamingo', 'flamingolar', 'flamingos',
-    'ördek', 'ördekler', 'duck', 'ducks',
-    'kaz', 'kazlar', 'goose', 'geese',
-    'kuğu', 'kuğular', 'swan', 'swans',
-    'martı', 'martılar', 'gull', 'gulls',
-    'karga', 'kargalar', 'crow', 'crows',
-    'ağaçkakan', 'ağaçkakanlar', 'woodpecker', 'woodpeckers',
-    'serçe', 'serçeler', 'sparrow', 'sparrows',
-    'güvercin', 'güvercinler', 'pigeon', 'dove', 'doves',
-    'sincap', 'sincaplar', 'squirrel', 'squirrels',
-    'kirpi', 'kirpiler', 'hedgehog', 'hedgehogs',
-    'tavşan', 'tavşanlar', 'hare', 'hares', 'rabbit', 'rabbits',
-    'yarasa', 'yarasalar', 'bat', 'bats',
-    'maymun', 'maymunlar', 'monkey', 'monkeys', 'primate', 'primates', 'primat',
-    'fok', 'foklar', 'seal', 'seals',
-    'sırtlan', 'sırtlanlar', 'hyena', 'hyenas',
-    'vaşak', 'vaşaklar', 'lynx', 'lynxes',
-    'porsuk', 'porsuklar', 'badger', 'badgers',
-    'ceylan', 'ceylanlar', 'gazelle', 'gazelles',
-    'kunduz', 'kunduzlar', 'beaver', 'beavers',
-    'samur', 'samurlar', 'otter', 'otters',
-    'panda', 'pandalar',
-    'fil', 'filler', 'elephant', 'elephants',
-    'gergedan', 'gergedanlar', 'rhino', 'rhinoceros',
-    'kanguru', 'kangurular', 'kangaroo', 'kangaroos',
-    'timsah', 'timsahlar', 'crocodile', 'crocodiles',
-    'ahtapot', 'ahtapotlar', 'octopus', 'octopuses',
-    'kalamar', 'kalamarlar', 'squid', 'squids',
-    'yengeç', 'yengeçler', 'crab', 'crabs',
-    'ıstakoz', 'istakoz', 'lobster',
-    'karides', 'shrimp',
-    'yumuşakça', 'yumuşakçalar', 'mollusk', 'mollusca',
-    'salyangoz', 'salyangozlar', 'snail', 'snails',
-    'denizanası', 'denizanaları', 'jellyfish',
-    'mercan', 'mercanlar', 'coral', 'corals',
-    'arı', 'arılar', 'bee', 'bees',
-    'karınca', 'karıncalar', 'ant', 'ants',
-    'yusufçuk', 'yusufçuklar', 'dragonfly', 'dragonflies',
-    'çekirge', 'çekirgeler', 'grasshopper', 'locust',
-    'sinek', 'sinekler', 'fly', 'flies',
-    'akrep', 'akrepler', 'scorpion', 'scorpions',
-    'kene', 'keneler', 'tick', 'ticks',
-    'bukalemun', 'bukalemunlar', 'chameleon', 'chameleons',
-    'deniz yıldızı', 'deniz yıldızları', 'starfish', 'sea star', 'sea stars',
-    'deniz kestanesi', 'deniz kestaneleri', 'sea urchin', 'sea urchins',
-    'sülük', 'sülükler', 'leech', 'leeches',
-    'peygamberdevesi', 'peygamberdeveleri', 'mantis', 'praying mantis',
-    'zebra', 'zebralar', 'zebras',
-    'at sineği', 'at sinekleri', 'horsefly', 'horseflies', 'horse fly', 'horse flies',
-  ].map(s => foldTurkishChars(s))
-);
-
-function isGeneralGroupAliasQuery(query: string): boolean {
-  const folded = foldTurkishChars(query);
-  for (const variant of stripCommonPlurals(folded)) {
-    if (GENERAL_GROUP_PRIORITY_ALIASES.has(variant)) return true;
-  }
-  return false;
-}
+// GENERAL_GROUP_PRIORITY_ALIASES ve isGeneralGroupAliasQuery ./taxonomyRegistry içinden içe aktarılır.
 
 function translateTaxonRankTr(rank?: string): string {
   switch ((rank || '').toUpperCase()) {
@@ -6312,7 +4567,7 @@ async function fetchTaxonBilingualLabel(
   rank?: string,
   skipGbifVernacular = false
 ): Promise<{ trName?: string; enName?: string }> {
-  const cacheKey = `taxon-label:v1:${speciesKey}:${scientificName.toLowerCase()}`;
+  const cacheKey = `taxon-label:v6:${speciesKey}:${scientificName.toLowerCase()}`;
   const cached = getCached<{ trName?: string; enName?: string }>(cacheKey);
   if (cached) return cached;
 
@@ -6350,11 +4605,15 @@ async function fetchTaxonBilingualLabel(
           (!x.iconic_taxon_name || ANIMAL_INAT_ICONIC_TAXA.has(String(x.iconic_taxon_name).toLowerCase()))
       );
       if (exactInat) {
-        if (exactInat.preferred_common_name && String(exactInat.preferred_common_name).toLowerCase() !== scientificName.toLowerCase()) {
-          trName = exactInat.preferred_common_name;
-        }
         if (exactInat.english_common_name && String(exactInat.english_common_name).toLowerCase() !== scientificName.toLowerCase()) {
           enName = exactInat.english_common_name;
+        }
+        if (
+          exactInat.preferred_common_name &&
+          String(exactInat.preferred_common_name).toLowerCase() !== scientificName.toLowerCase() &&
+          (!enName || String(exactInat.preferred_common_name).toLowerCase() !== enName.toLowerCase())
+        ) {
+          trName = exactInat.preferred_common_name;
         }
       }
     }
@@ -6482,7 +4741,7 @@ export async function expandTaxonCandidateToSubgroupsPaged(
     };
   }
 
-  const cacheKey = `expand-bb-subgroups:v3:${memberKeys.join(',')}:${(effectiveParent.rank || '').toUpperCase()}`;
+  const cacheKey = `expand-bb-subgroups:v6:${memberKeys.join(',')}:${(effectiveParent.rank || '').toUpperCase()}`;
   if (!existingResult && !fetchAll) {
     const cached = getCached<TaxonSubgroupExpansionResult>(cacheKey);
     if (cached) return cached;
@@ -6924,7 +5183,7 @@ async function resolveDynamicHigherTaxonGroups(
 }> {
   const clean = normalizeSearchQuery(query);
   const cleanCountry = normalizeDiscoveryCountryCode(countryCode);
-  const cacheKey = `dynamic-groups:v5:${toTrLower(clean)}:${cleanCountry || 'GLOBAL'}`;
+  const cacheKey = `dynamic-groups:v6:${toTrLower(clean)}:${cleanCountry || 'GLOBAL'}`;
   const cached = getCached<{
     groups: TaxonGroupCandidate[];
     subgroupPagination?: SubgroupPaginationMeta;
@@ -7215,7 +5474,7 @@ export async function resolveSearchIntent(
     };
   }
 
-  const cacheKey = `search-intent:v2:${toTrLower(normalizedInput)}:${cleanCountry || 'GLOBAL'}`;
+  const cacheKey = `search-intent:v6:${toTrLower(normalizedInput)}:${cleanCountry || 'GLOBAL'}`;
   const cached = getCached<SearchIntentResult>(cacheKey);
   if (cached) return cached;
 
@@ -7248,7 +5507,7 @@ export async function resolveSearchIntent(
         query: normalizedInput,
         countryCode: cleanCountry,
         groups: verifiedGroups,
-        activeGroupId: verifiedGroups[0].id,
+        activeGroupId: resolvePreferredSubgroupIdForQuery(groupProfile, normalizedInput, verifiedGroups),
         unresolvedGroups: unresolvedGroups.length > 0 ? unresolvedGroups : undefined,
       };
       if (!hasApiError) {
@@ -7488,6 +5747,7 @@ interface BackboneCatalogPoolState {
   rawSeenKeys: Set<number>;
   nextRawCandidateIndex: number;
   allowedResolved: boolean;
+  countrySeeded?: boolean;
   verifiedItems: DiscoveredSpeciesItem[];
   seenAcceptedKeys: Set<number>;
   seenCanonicalNames: Set<string>;
@@ -7579,7 +5839,7 @@ async function batchFetchEvidenceBasisCounts(
 
   const missingKeys: number[] = [];
   for (const k of uniqueKeys) {
-    const cached = getCached<EvidenceBasisEntry>(`evidence-basis:v1:${k}`);
+    const cached = getCached<EvidenceBasisEntry>(`evidence-basis:v6:${k}`);
     if (cached && cached.ok) {
       result.set(k, cached);
     } else {
@@ -7636,7 +5896,7 @@ async function batchFetchEvidenceBasisCounts(
       };
       result.set(k, entry);
       if (bothOk) {
-        setCached(`evidence-basis:v1:${k}`, entry, 30 * 60 * 1000);
+        setCached(`evidence-basis:v6:${k}`, entry, 30 * 60 * 1000);
       }
     }
   });
@@ -7650,7 +5910,7 @@ async function evaluateSpeciesEvidence(
   preloadedBasis?: EvidenceBasisEntry
 ): Promise<SpeciesEvidenceSummary> {
   const key = Number(resolvedSp.key);
-  const evidenceCacheKey = `gbif-species-evidence:v5:${key}`;
+  const evidenceCacheKey = `gbif-species-evidence:v6:${key}`;
   const cached = getCached<SpeciesEvidenceSummary>(evidenceCacheKey);
   if (cached) return cached;
 
@@ -7828,16 +6088,21 @@ async function fetchExcludedSubspeciesCount(
   countryParam: string,
   nonFossilBasisParam: string
 ): Promise<{ status: OccurrenceCountStatus; count: number }> {
-  if (!taxonKeys || taxonKeys.length === 0) return { status: 'OK', count: 0 };
-  const cacheKey = `discover-excl-sub:v2:${taxonKeys.join(',')}:${countryParam}:${nonFossilBasisParam ? 1 : 0}`;
+  const normalizedKeys = Array.from(
+    new Set((taxonKeys || []).filter(k => Number.isInteger(k) && k > 0))
+  ).sort((a, b) => a - b);
+  if (normalizedKeys.length === 0) return { status: 'OK', count: 0 };
+  const cacheKey = `discover-excl-sub:v7:${normalizedKeys.join(',')}:${countryParam}:${nonFossilBasisParam ? 1 : 0}`;
   const cached = getCached<{ status: OccurrenceCountStatus; count: number }>(cacheKey);
   if (cached !== null) return cached;
 
   return runDedupedInFlight(`in-flight:${cacheKey}`, async () => {
-    const primarySubKey = taxonKeys[0];
+    const rechecked = getCached<{ status: OccurrenceCountStatus; count: number }>(cacheKey);
+    if (rechecked !== null) return rechecked;
+    const taxonParams = normalizedKeys.map(k => `taxonKey=${k}`).join('&');
     try {
       const parsed = await fetchSafeJson<{ count?: number }>(
-        `https://api.gbif.org/v1/occurrence/search?taxonKey=${primarySubKey}${countryParam}${nonFossilBasisParam}&limit=0`,
+        `https://api.gbif.org/v1/occurrence/search?${taxonParams}${countryParam}${nonFossilBasisParam}&limit=0`,
         'GBIF Excluded Subspecies Count API',
         1,
         6000
@@ -7851,6 +6116,133 @@ async function fetchExcludedSubspeciesCount(
       // ignore, return ERROR below without caching
     }
     return { status: 'ERROR', count: 0 };
+  });
+}
+
+interface MixedParentDiscoveryAdjustment {
+  status: 'CLEAN' | 'EXCLUDED' | 'NULL_PRESENT' | 'INCOMPLETE_FACET' | 'API_ERROR';
+  excludedCount: number;
+  nullCount: number;
+  synonymCount: number;
+}
+
+async function fetchMixedParentDiscoveryAdjustment(
+  speciesKey: number,
+  countryCode: string,
+  nonFossilBasisParam: string
+): Promise<MixedParentDiscoveryAdjustment> {
+  const hasChildExcl = MIXED_PARENT_EXCLUDED_CHILD_KEYS.has(speciesKey);
+  const hasSynExcl = MIXED_PARENT_EXCLUDED_SYNONYM_KEYS.has(speciesKey);
+  if (!hasChildExcl && !hasSynExcl) {
+    return { status: 'CLEAN', excludedCount: 0, nullCount: 0, synonymCount: 0 };
+  }
+
+  const cacheKey = `discover-mixed-adj:v7:${speciesKey}:${countryCode || 'GLOBAL'}:${nonFossilBasisParam ? 1 : 0}`;
+  const cached = getCached<MixedParentDiscoveryAdjustment>(cacheKey);
+  if (cached) return cached;
+
+  return runDedupedInFlight(`in-flight:${cacheKey}`, async () => {
+    const rechecked = getCached<MixedParentDiscoveryAdjustment>(cacheKey);
+    if (rechecked) return rechecked;
+
+    const countryParam = countryCode ? `&country=${encodeURIComponent(countryCode)}` : '';
+    const baseQueryParams = `taxonKey=${speciesKey}${countryParam}${nonFossilBasisParam}`;
+    const facetParams =
+      (hasChildExcl ? '&facet=acceptedTaxonKey' : '') +
+      (hasSynExcl ? '&facet=taxonKey' : '') +
+      '&facetMincount=1';
+    const url = `https://api.gbif.org/v1/occurrence/search?${baseQueryParams}&limit=0${facetParams}&facetLimit=${FACET_PAGE_LIMIT}`;
+
+    try {
+      const parsed = await fetchSafeJson<Record<string, any>>(
+        url,
+        'GBIF Mixed Taxon Discovery Facet API',
+        1,
+        7500
+      );
+      if (
+        !parsed.ok ||
+        !parsed.data ||
+        typeof parsed.data.count !== 'number' ||
+        !Number.isFinite(parsed.data.count) ||
+        parsed.data.count < 0
+      ) {
+        return { status: 'API_ERROR', excludedCount: 0, nullCount: 0, synonymCount: 0 };
+      }
+
+      const totalCount: number = parsed.data.count;
+      let synonymCount = 0;
+      if (hasSynExcl) {
+        const excludedSynKeys = MIXED_PARENT_EXCLUDED_SYNONYM_KEYS.get(speciesKey)!;
+        const taxonFacet = parsed.data.facets?.find((f: { field: string }) => f.field === 'TAXON_KEY');
+        if (taxonFacet && Array.isArray(taxonFacet.counts)) {
+          for (const item of taxonFacet.counts) {
+            const k = Number(item?.name);
+            const cnt = typeof item?.count === 'number' && Number.isFinite(item.count) ? item.count : 0;
+            if (excludedSynKeys.has(k) && cnt > 0) {
+              synonymCount += cnt;
+            }
+          }
+        }
+      }
+
+      if (!hasChildExcl) {
+        const res: MixedParentDiscoveryAdjustment = {
+          status: 'CLEAN',
+          excludedCount: 0,
+          nullCount: 0,
+          synonymCount,
+        };
+        setCached(cacheKey, res, 15 * 60 * 1000);
+        return res;
+      }
+
+      const accFacet = parsed.data.facets?.find((f: { field: string }) => f.field === 'ACCEPTED_TAXON_KEY');
+      if (!accFacet || !Array.isArray(accFacet.counts)) {
+        return { status: 'API_ERROR', excludedCount: 0, nullCount: 0, synonymCount };
+      }
+
+      const { countsMap, isComplete } = await fetchRemainingAcceptedTaxonFacetPages(
+        baseQueryParams,
+        accFacet.counts
+      );
+      if (!isComplete) {
+        return { status: 'INCOMPLETE_FACET', excludedCount: 0, nullCount: 0, synonymCount };
+      }
+
+      const excludedChildKeys = MIXED_PARENT_EXCLUDED_CHILD_KEYS.get(speciesKey)!;
+      let accFacetSum = 0;
+      let excludedCount = 0;
+      for (const [k, cnt] of countsMap.entries()) {
+        accFacetSum += cnt;
+        if (excludedChildKeys.has(k)) {
+          excludedCount += cnt;
+        }
+      }
+      const nullCount = Math.max(0, totalCount - accFacetSum);
+
+      if (excludedCount > 0 && nullCount > 0) {
+        const res: MixedParentDiscoveryAdjustment = {
+          status: 'NULL_PRESENT',
+          excludedCount: 0,
+          nullCount,
+          synonymCount,
+        };
+        setCached(cacheKey, res, 15 * 60 * 1000);
+        return res;
+      }
+
+      const res: MixedParentDiscoveryAdjustment = {
+        status: excludedCount > 0 ? 'EXCLUDED' : 'CLEAN',
+        excludedCount,
+        nullCount,
+        synonymCount,
+      };
+      setCached(cacheKey, res, 15 * 60 * 1000);
+      return res;
+    } catch {
+      return { status: 'API_ERROR', excludedCount: 0, nullCount: 0, synonymCount: 0 };
+    }
   });
 }
 
@@ -7966,7 +6358,7 @@ export async function fetchBatchOccurrenceCounts(
   let errorReason: string | undefined;
 
   await runWithConcurrencyLimit(chunks, 2, async (chunkKeys) => {
-    const chunkCacheKey = `occ-batch:v3:${chunkKeys.join(',')}:${countryCode || 'GLOBAL'}:${nonFossilBasisParam ? 1 : 0}`;
+    const chunkCacheKey = `occ-batch:v7:${chunkKeys.join(',')}:${countryCode || 'GLOBAL'}:${nonFossilBasisParam ? 1 : 0}`;
     const cachedChunk = getCached<Array<[number, number]>>(chunkCacheKey);
     if (cachedChunk) {
       const cachedMap = new Map(cachedChunk);
@@ -8056,21 +6448,25 @@ export interface ScopeOccurrenceResult {
 export async function fetchScopeTotalOccurrences(
   taxonKeys: number[],
   countryCode: string,
-  nonFossilBasisParam: string
+  nonFossilBasisParam: string,
+  keyParamName: 'taxonKey' | 'speciesKey' = 'taxonKey'
 ): Promise<ScopeOccurrenceResult> {
-  if (taxonKeys.length === 0) {
+  const normalizedKeys = Array.from(
+    new Set((taxonKeys || []).filter((k): k is number => Number.isInteger(k) && k > 0))
+  ).sort((a, b) => a - b);
+  if (normalizedKeys.length === 0) {
     return {
       status: 'ERROR',
       count: null,
       errorMessage: 'Kapsam gözlem sayısı için geçerli takson anahtarı bulunamadı.',
     };
   }
-  const cacheKey = `scope-total-occ:v2:${taxonKeys.join(',')}:${countryCode || 'GLOBAL'}:${nonFossilBasisParam ? 1 : 0}`;
+  const cacheKey = `scope-total-occ:v7:${keyParamName}:${normalizedKeys.join(',')}:${countryCode || 'GLOBAL'}:${nonFossilBasisParam ? 1 : 0}`;
   const cached = getCached<ScopeOccurrenceResult>(cacheKey);
   if (cached !== null) return cached;
 
   return runDedupedInFlight(`in-flight:${cacheKey}`, async () => {
-    const taxonQueryParams = taxonKeys.map(k => `taxonKey=${k}`).join('&');
+    const taxonQueryParams = normalizedKeys.map(k => `${keyParamName}=${k}`).join('&');
     const countryParam = countryCode ? `&country=${encodeURIComponent(countryCode)}` : '';
     const url = `https://api.gbif.org/v1/occurrence/search?${taxonQueryParams}${countryParam}${nonFossilBasisParam}&limit=0`;
 
@@ -8126,6 +6522,7 @@ export async function discoverSpeciesByGroup(
   let queryLabel = '';
   let groups: TaxonGroupCandidate[] = options.groups ? [...options.groups] : [];
   let unresolvedGroups = options.unresolvedGroups ? [...options.unresolvedGroups] : [];
+  let intentActiveGroupId: string | undefined;
 
   if (typeof groupOrQuery === 'string') {
     queryLabel = normalizeSearchQuery(groupOrQuery);
@@ -8134,6 +6531,7 @@ export async function discoverSpeciesByGroup(
       if (intent.mode === 'TAXON_GROUP_DISCOVERY' && intent.groups && intent.groups.length > 0) {
         groups = intent.groups;
         unresolvedGroups = intent.unresolvedGroups || unresolvedGroups;
+        intentActiveGroupId = intent.activeGroupId;
       } else if (intent.mode === 'SINGLE_SPECIES' && intent.matchedSpecies?.usageKey) {
         groups = [{
           id: `single-${intent.matchedSpecies.usageKey}`,
@@ -8163,6 +6561,7 @@ export async function discoverSpeciesByGroup(
   );
   const activeGroup =
     verifiedGroups.find(g => g.id === options.groupId) ||
+    (intentActiveGroupId ? verifiedGroups.find(g => g.id === intentActiveGroupId) : undefined) ||
     verifiedGroups[0];
 
   if (!activeGroup) {
@@ -8199,7 +6598,7 @@ export async function discoverSpeciesByGroup(
     )
   ).sort((a, b) => a - b);
 
-  const discoveryCacheKey = `discover-bb:v2:${activeTaxonKeys.join(',')}:${activeGroup.id}:${countryCode || 'GLOBAL'}:p${page}:s${pageSize}:f${includeFossilOnly ? 1 : 0}:u${includeUncertainTaxa ? 1 : 0}:i${enrichWithInaturalist ? 1 : 0}`;
+  const discoveryCacheKey = `discover-bb:v7:${activeTaxonKeys.join(',')}:${activeGroup.id}:${countryCode || 'GLOBAL'}:d${activeGroup.allowDomestic === false ? 0 : 1}:p${page}:s${pageSize}:f${includeFossilOnly ? 1 : 0}:u${includeUncertainTaxa ? 1 : 0}:i${enrichWithInaturalist ? 1 : 0}`;
   const cachedResult = getCached<SpeciesDiscoveryResult>(discoveryCacheKey);
   if (cachedResult) return cachedResult;
 
@@ -8211,8 +6610,8 @@ export async function discoverSpeciesByGroup(
       (activeGroup.excludedOrderNames || []).map(n => n.toLowerCase())
     );
 
-    // ÜLKEDEN VE GÖZLEM SAYILARINDAN TAMAMEN BAĞIMSIZ GBIF BACKBONE KATALOG HAVUZU
-    const backbonePoolCacheKey = `discover-bb-pool:v3:${activeTaxonKeys.join(',')}:${activeGroup.id}:f${includeFossilOnly ? 1 : 0}:u${includeUncertainTaxa ? 1 : 0}`;
+    // Ülke kapsamlı keşifte ülke gözlem faseti ile tohumlanan (ve allowDomestic politikasını izole eden) GBIF katalog havuzu
+    const backbonePoolCacheKey = `discover-bb-pool:v7:${activeTaxonKeys.join(',')}:${activeGroup.id}:${countryCode || 'GLOBAL'}:d${activeGroup.allowDomestic === false ? 0 : 1}:f${includeFossilOnly ? 1 : 0}:u${includeUncertainTaxa ? 1 : 0}`;
     const cachedPool = getCached<BackboneCatalogPoolState>(backbonePoolCacheKey);
     let pool: BackboneCatalogPoolState = cachedPool
       ? {
@@ -8238,6 +6637,7 @@ export async function discoverSpeciesByGroup(
           rawSeenKeys: new Set<number>(),
           nextRawCandidateIndex: 0,
           allowedResolved: false,
+          countrySeeded: false,
           verifiedItems: [],
           seenAcceptedKeys: new Set<number>(),
           seenCanonicalNames: new Set<string>(),
@@ -8271,6 +6671,18 @@ export async function discoverSpeciesByGroup(
             synonymOf = synonymOf || resolvedSp.canonicalName || resolvedSp.scientificName;
             const accSp = await fetchSpeciesDetailCached(Number(resolvedSp.acceptedKey));
             if (accSp?.key) resolvedSp = accSp;
+          }
+
+          const preCanonLower = String(resolvedSp.canonicalName || resolvedSp.scientificName || '').trim().toLowerCase();
+          const rawCanonLower = String(rawCandidate.canonicalName || rawCandidate.scientificName || '').trim().toLowerCase();
+          if (
+            excludedSciSet.has(preCanonLower) ||
+            excludedSciSet.has(rawCanonLower) ||
+            activeGroup.excludedTaxonKeys?.includes(Number(resolvedSp.key)) ||
+            activeGroup.excludedTaxonKeys?.includes(Number(rawCandidate.key)) ||
+            (DOMESTIC_CANONICAL_NAMES.has(preCanonLower) && activeGroup.allowDomestic === false)
+          ) {
+            return { kind: 'EARLY' as const, earlyFiltered: 'EXCLUDED' as const };
           }
 
           if (resolvedSp.rank && String(resolvedSp.rank).toUpperCase() !== 'SPECIES' && resolvedSp.speciesKey && resolvedSp.speciesKey !== resolvedSp.key) {
@@ -8317,9 +6729,11 @@ export async function discoverSpeciesByGroup(
             return { kind: 'EARLY' as const, earlyFiltered: 'EXCLUDED' as const };
           }
 
-          const localSciEntry = BILINGUAL_SPECIES_ENTRIES.find(
-            e => e.entry.scientificName.toLowerCase() === canonicalLower
-          )?.entry;
+          const localSciEntry =
+            lookupRegistryEntryByScientificName(canonical) ||
+            BILINGUAL_SPECIES_ENTRIES.find(
+              e => e.entry.scientificName.toLowerCase() === canonicalLower
+            )?.entry;
 
           return {
             kind: 'CANDIDATE' as const,
@@ -8340,7 +6754,7 @@ export async function discoverSpeciesByGroup(
         const spKey = Number(sp.key);
         if (
           sp.extinct === undefined &&
-          !getCached<SpeciesEvidenceSummary>(`gbif-species-evidence:v5:${spKey}`)
+          !getCached<SpeciesEvidenceSummary>(`gbif-species-evidence:v6:${spKey}`)
         ) {
           unresolvedExtinctKeys.push(spKey);
         }
@@ -8425,13 +6839,24 @@ export async function discoverSpeciesByGroup(
 
       const acceptedKey = Number(resolvedSp.acceptedKey || resolvedSp.key);
       if (pool.seenAcceptedKeys.has(acceptedKey) || pool.seenCanonicalNames.has(canonicalLower)) {
-        const existing = pool.verifiedItems.find(
-          item => item.acceptedUsageKey === acceptedKey || item.canonicalName.toLowerCase() === canonicalLower
-        ) || acceptedItems.find(
+        const verifiedIdx = pool.verifiedItems.findIndex(
           item => item.acceptedUsageKey === acceptedKey || item.canonicalName.toLowerCase() === canonicalLower
         );
-        if (existing && synonymOf && !existing.synonymOf) {
-          existing.synonymOf = synonymOf;
+        if (verifiedIdx >= 0) {
+          const existing = pool.verifiedItems[verifiedIdx];
+          if (synonymOf && !existing.synonymOf) {
+            pool.verifiedItems[verifiedIdx] = { ...existing, synonymOf };
+          }
+        } else {
+          const acceptedIdx = acceptedItems.findIndex(
+            item => item.acceptedUsageKey === acceptedKey || item.canonicalName.toLowerCase() === canonicalLower
+          );
+          if (acceptedIdx >= 0) {
+            const existing = acceptedItems[acceptedIdx];
+            if (synonymOf && !existing.synonymOf) {
+              acceptedItems[acceptedIdx] = { ...existing, synonymOf };
+            }
+          }
         }
         continue;
       }
@@ -8493,6 +6918,11 @@ export async function discoverSpeciesByGroup(
     return acceptedItems;
   };
 
+  // Fosil dışı kapsamda FOSSIL_SPECIMEN ve MATERIAL_CITATION dışarıda tutulur; OCCURRENCE kayıtları kapsam içine alınır
+  const nonFossilBasisParam = includeFossilOnly
+    ? ''
+    : '&basisOfRecord=HUMAN_OBSERVATION&basisOfRecord=OBSERVATION&basisOfRecord=MACHINE_OBSERVATION&basisOfRecord=PRESERVED_SPECIMEN&basisOfRecord=MATERIAL_SAMPLE&basisOfRecord=LIVING_SPECIMEN&basisOfRecord=OCCURRENCE';
+
   // Durum A: Özel biyolojik beyaz liste tanımlı alt gruplar (kurt, çakallar, koyote, yeleli kurt, evcil kedi)
   if (activeGroup.allowedCanonicalNames && activeGroup.allowedCanonicalNames.length > 0) {
     if (!pool.allowedResolved) {
@@ -8533,8 +6963,66 @@ export async function discoverSpeciesByGroup(
       }
     }
   }
-  // Durum C: Genel GBIF Backbone sayfalı katalog keşfi (tekil üst takson veya COMPOSITE_GROUP)
+  // Durum C: Genel GBIF Backbone sayfalı katalog keşfi (seçili ülkede gözlenen türler öncelikli tohumlanır)
   else {
+    // Ülke bazlı aramalarda seçili ülkede gerçek gözlemi bulunan türleri (ör. Türkiye'deki Felis catus, Lynx lynx, Felis chaus vb.)
+    // en başta tohumla ki ülke içi türler ilk sayfada kaybolmasın.
+    if (countryCode && !pool.countrySeeded) {
+      pool.countrySeeded = true;
+      const seedKeyCounts = new Map<number, number>();
+      const taxonChunks: number[][] = [];
+      for (let i = 0; i < activeTaxonKeys.length; i += 10) {
+        taxonChunks.push(activeTaxonKeys.slice(i, i + 10));
+      }
+      await runWithConcurrencyLimit(taxonChunks, 2, async (chunk) => {
+        const taxonParams = chunk.map(k => `taxonKey=${k}`).join('&');
+        const seedUrl = `https://api.gbif.org/v1/occurrence/search?${taxonParams}&country=${encodeURIComponent(countryCode)}${nonFossilBasisParam}&limit=0&facet=speciesKey&facetLimit=80`;
+        const seedParsed = await fetchSafeJson<{ facets?: Array<{ field?: string; counts?: Array<{ name?: string; count?: number }> }> }>(
+          seedUrl,
+          'GBIF Country Species Facet Seed API',
+          1,
+          7000
+        );
+        if (seedParsed.ok && Array.isArray(seedParsed.data?.facets)) {
+          const spFacet = seedParsed.data.facets.find(
+            f => f && (f.field === 'speciesKey' || f.field === 'SPECIES_KEY')
+          );
+          if (spFacet && Array.isArray(spFacet.counts)) {
+            for (const rc of spFacet.counts) {
+              const k = Number(rc?.name);
+              const cnt = typeof rc?.count === 'number' ? rc.count : 0;
+              if (Number.isInteger(k) && k > 0 && cnt > 0) {
+                seedKeyCounts.set(k, Math.max(seedKeyCounts.get(k) ?? 0, cnt));
+              }
+            }
+          }
+        }
+      });
+
+      const topSeedKeys = Array.from(seedKeyCounts.entries())
+        .sort((a, b) => b[1] - a[1])
+        .map(([k]) => k)
+        .filter(k => !pool.rawSeenKeys.has(k))
+        .slice(0, 40);
+
+      if (topSeedKeys.length > 0) {
+        const seededDetails = await runWithConcurrencyLimit(topSeedKeys, 3, async (k) => {
+          const sp = await fetchSpeciesDetailCached(k);
+          return { k, sp };
+        });
+        for (const sr of seededDetails) {
+          if (sr.status !== 'fulfilled' || !sr.value.sp?.key) continue;
+          const { k, sp } = sr.value;
+          const resolvedKey = Number(sp.key);
+          if (!pool.rawSeenKeys.has(k) && !pool.rawSeenKeys.has(resolvedKey)) {
+            pool.rawSeenKeys.add(k);
+            pool.rawSeenKeys.add(resolvedKey);
+            pool.rawCandidates.push(sp);
+          }
+        }
+      }
+    }
+
     const maxBatchesPerCall = 16;
     let batchesProcessed = 0;
 
@@ -8737,45 +7225,146 @@ export async function discoverSpeciesByGroup(
     .map(item => ({ ...item }));
 
   // AŞAMA 2: Seçilen kapsam (TR / Global) ve Global karşılaştırma için gözlem sayılarını ayrıca zenginleştir
-  const nonFossilBasisParam = includeFossilOnly
-    ? ''
-    : '&basisOfRecord=HUMAN_OBSERVATION&basisOfRecord=OBSERVATION&basisOfRecord=MACHINE_OBSERVATION&basisOfRecord=PRESERVED_SPECIMEN&basisOfRecord=MATERIAL_SAMPLE&basisOfRecord=LIVING_SPECIMEN';
-
   const pageKeys = pageSpecies.map(s => s.acceptedUsageKey);
+  const isWhitelistOrSingleSpecies =
+    Boolean(activeGroup.allowedCanonicalNames && activeGroup.allowedCanonicalNames.length > 0) ||
+    (String(activeGroup.rank || '').toUpperCase() === 'SPECIES' && activeTaxonKeys.length === 1);
+  const verifiedSpeciesKeys = Array.from(
+    new Set(
+      pool.verifiedItems
+        .map(item => item.acceptedUsageKey)
+        .filter((k): k is number => Number.isInteger(k) && k > 0)
+    )
+  ).sort((a, b) => a - b);
+
+  const scopeTotalPromise: Promise<ScopeOccurrenceResult> = isWhitelistOrSingleSpecies
+    ? (verifiedSpeciesKeys.length > 0
+        ? fetchScopeTotalOccurrences(verifiedSpeciesKeys, countryCode, nonFossilBasisParam, 'speciesKey')
+        : Promise.resolve<ScopeOccurrenceResult>({ status: 'OK', count: 0 }))
+    : fetchScopeTotalOccurrences(activeTaxonKeys, countryCode, nonFossilBasisParam, 'taxonKey');
+
   const [scopeBatch, globalBatch, scopeTotalResult] = await Promise.all([
     fetchBatchOccurrenceCounts(pageKeys, countryCode, nonFossilBasisParam),
     countryCode
       ? fetchBatchOccurrenceCounts(pageKeys, '', nonFossilBasisParam)
       : Promise.resolve<BatchOccurrenceCountsResult | null>(null),
-    fetchScopeTotalOccurrences(activeTaxonKeys, countryCode, nonFossilBasisParam),
+    scopeTotalPromise,
   ]);
 
   const totalOccurrencesStatus: OccurrenceCountStatus = scopeTotalResult.status;
-  const totalOccurrencesInScope: number | null =
+  let totalOccurrencesInScope: number | null =
     scopeTotalResult.status === 'OK' ? scopeTotalResult.count : null;
   const totalOccurrencesError: string | undefined =
     scopeTotalResult.status === 'ERROR' ? scopeTotalResult.errorMessage : undefined;
 
   const scopeCountryParam = countryCode ? `&country=${encodeURIComponent(countryCode)}` : '';
-  const hasWolfSubspeciesExcl =
+  const hasDomesticGroupExcl =
     Boolean(activeGroup.excludedTaxonKeys && activeGroup.excludedTaxonKeys.length > 0) &&
-    pageKeys.includes(5219173);
+    activeGroup.allowDomestic === false;
 
   let exclScopeResult: { status: OccurrenceCountStatus; count: number } = { status: 'OK', count: 0 };
-  let exclGlobalResult: { status: OccurrenceCountStatus; count: number } = { status: 'OK', count: 0 };
-  if (hasWolfSubspeciesExcl && activeGroup.excludedTaxonKeys) {
-    const [es, eg] = await Promise.all([
-      fetchExcludedSubspeciesCount(activeGroup.excludedTaxonKeys, scopeCountryParam, nonFossilBasisParam),
-      countryCode
-        ? fetchExcludedSubspeciesCount(activeGroup.excludedTaxonKeys, '', nonFossilBasisParam)
-        : Promise.resolve<{ status: OccurrenceCountStatus; count: number }>({ status: 'OK', count: 0 }),
-    ]);
-    exclScopeResult = es;
-    exclGlobalResult = countryCode ? eg : es;
+  if (hasDomesticGroupExcl && activeGroup.excludedTaxonKeys) {
+    exclScopeResult = await fetchExcludedSubspeciesCount(
+      activeGroup.excludedTaxonKeys,
+      scopeCountryParam,
+      nonFossilBasisParam
+    );
   }
+
+  // Madde 5B/5C: Karışık ana türler (7 ana tür, 15 dışlanan alt takson + 2 doğrudan sinonim uyarısı) için ortak faset ayrıştırması
+  const candidateMixedKeys = Array.from(
+    new Set([...pageKeys, ...(isWhitelistOrSingleSpecies ? verifiedSpeciesKeys : [])])
+  ).filter(k => MIXED_PARENT_EXCLUDED_CHILD_KEYS.has(k) || MIXED_PARENT_EXCLUDED_SYNONYM_KEYS.has(k));
+
+  const scopeMixedTargetKeys = candidateMixedKeys.filter(k => {
+    const st = scopeBatch.keyStatuses.get(k);
+    if (isWhitelistOrSingleSpecies) {
+      return !(st === 'OK' && (scopeBatch.counts.get(k) ?? 0) === 0);
+    }
+    return st === 'OK' && (scopeBatch.counts.get(k) ?? 0) > 0;
+  });
+  const globalMixedTargetKeys = countryCode
+    ? candidateMixedKeys.filter(k =>
+        Boolean(globalBatch && globalBatch.keyStatuses.get(k) === 'OK' && (globalBatch.counts.get(k) ?? 0) > 0)
+      )
+    : [];
+
+  const scopeMixedMap = new Map<number, MixedParentDiscoveryAdjustment>();
+  const globalMixedMap = new Map<number, MixedParentDiscoveryAdjustment>();
+
+  await Promise.all([
+    runWithConcurrencyLimit(scopeMixedTargetKeys, 3, async (k) => {
+      const adj = await fetchMixedParentDiscoveryAdjustment(k, countryCode, nonFossilBasisParam);
+      scopeMixedMap.set(k, adj);
+    }),
+    countryCode
+      ? runWithConcurrencyLimit(globalMixedTargetKeys, 3, async (k) => {
+          const adj = await fetchMixedParentDiscoveryAdjustment(k, '', nonFossilBasisParam);
+          globalMixedMap.set(k, adj);
+        })
+      : Promise.resolve(),
+  ]);
 
   let scopeOkCount = 0;
   let scopeErrCount = 0;
+  let hasExclSubspeciesError = false;
+  let hasDomesticExclError = false;
+  let domesticExcludedScopeCount = 0;
+  let mixedExcludedScopeTotal = 0;
+  let mixedSynonymScopeTotal = 0;
+  let mixedSynonymGlobalTotal = 0;
+  let hasMixedNullFallback = false;
+  let hasMixedIncompleteFacet = false;
+  let hasMixedApiError = false;
+
+  if (hasDomesticGroupExcl) {
+    if (exclScopeResult.status === 'OK') {
+      if (exclScopeResult.count > 0) {
+        domesticExcludedScopeCount = exclScopeResult.count;
+        if (totalOccurrencesInScope !== null) {
+          totalOccurrencesInScope = Math.max(0, totalOccurrencesInScope - exclScopeResult.count);
+        }
+      }
+    } else {
+      hasExclSubspeciesError = true;
+      hasDomesticExclError = true;
+    }
+  }
+
+  // Beyaz listeli / tekil tür gruplarında üst toplam, alt takson dışlamasını ve sayfa dışı veri kalitesi/sinonim durumlarını sayfadan bağımsız yansıtır
+  const scopeMixedKeysAccounted = new Set<number>();
+  if (isWhitelistOrSingleSpecies) {
+    for (const vk of verifiedSpeciesKeys) {
+      const isMixedParent =
+        MIXED_PARENT_EXCLUDED_CHILD_KEYS.has(vk) || MIXED_PARENT_EXCLUDED_SYNONYM_KEYS.has(vk);
+      if (!isMixedParent) continue;
+      scopeMixedKeysAccounted.add(vk);
+      const adj = scopeMixedMap.get(vk);
+      if (!adj) continue;
+
+      if (
+        MIXED_PARENT_EXCLUDED_CHILD_KEYS.has(vk) &&
+        adj.status === 'EXCLUDED' &&
+        adj.excludedCount > 0 &&
+        totalOccurrencesInScope !== null
+      ) {
+        totalOccurrencesInScope = Math.max(0, totalOccurrencesInScope - adj.excludedCount);
+      }
+      if (adj.synonymCount > 0) {
+        mixedSynonymScopeTotal += adj.synonymCount;
+      }
+      if (adj.status === 'NULL_PRESENT') {
+        hasExclSubspeciesError = true;
+        hasMixedNullFallback = true;
+      } else if (adj.status === 'INCOMPLETE_FACET') {
+        hasExclSubspeciesError = true;
+        hasMixedIncompleteFacet = true;
+      } else if (adj.status === 'API_ERROR') {
+        hasExclSubspeciesError = true;
+        hasMixedApiError = true;
+      }
+    }
+  }
 
   for (const item of pageSpecies) {
     const scopeStatus: OccurrenceCountStatus = scopeBatch.keyStatuses.get(item.acceptedUsageKey) ?? 'OK';
@@ -8791,13 +7380,101 @@ export async function discoverSpeciesByGroup(
     if (scopeStatus === 'OK') scopeOkCount++;
     else scopeErrCount++;
 
-    if (item.acceptedUsageKey === 5219173 && hasWolfSubspeciesExcl) {
-      if (scopeStatus === 'OK' && exclScopeResult.status === 'OK' && exclScopeResult.count > 0 && scopeCount > 0) {
-        scopeCount = Math.max(0, scopeCount - exclScopeResult.count);
-        item.excludedSubspeciesNote = `Evcil köpek (Canis familiaris / Canis lupus familiaris) kayıtları (${exclScopeResult.count.toLocaleString('tr-TR')}) çıkarıldı`;
+    const key = item.acceptedUsageKey;
+    const isMixedParent = MIXED_PARENT_EXCLUDED_CHILD_KEYS.has(key) || MIXED_PARENT_EXCLUDED_SYNONYM_KEYS.has(key);
+    if (isMixedParent) {
+      const scopeAdj = scopeStatus === 'OK' ? scopeMixedMap.get(key) : undefined;
+      const globalAdj = !countryCode
+        ? scopeAdj
+        : globalStatus === 'OK'
+          ? globalMixedMap.get(key)
+          : undefined;
+
+      if (scopeAdj?.status === 'EXCLUDED' && scopeAdj.excludedCount > 0 && scopeCount > 0) {
+        scopeCount = Math.max(0, scopeCount - scopeAdj.excludedCount);
+        mixedExcludedScopeTotal += scopeAdj.excludedCount;
       }
-      if (globalStatus === 'OK' && exclGlobalResult.status === 'OK' && exclGlobalResult.count > 0 && globalCount > 0) {
-        globalCount = Math.max(0, globalCount - exclGlobalResult.count);
+      if (globalAdj?.status === 'EXCLUDED' && globalAdj.excludedCount > 0 && globalCount > 0) {
+        globalCount = Math.max(0, globalCount - globalAdj.excludedCount);
+      }
+
+      if (scopeAdj && scopeAdj.synonymCount > 0 && !scopeMixedKeysAccounted.has(key)) {
+        mixedSynonymScopeTotal += scopeAdj.synonymCount;
+      }
+      if (globalAdj && globalAdj.synonymCount > 0) {
+        mixedSynonymGlobalTotal += globalAdj.synonymCount;
+      }
+
+      const itemNoteParts: string[] = [];
+      if (countryCode) {
+        const scExcl = scopeAdj?.status === 'EXCLUDED' ? scopeAdj.excludedCount : 0;
+        const glExcl = globalAdj?.status === 'EXCLUDED' ? globalAdj.excludedCount : 0;
+        if (scExcl > 0 && glExcl > 0) {
+          itemNoteParts.push(
+            `Karşıt evcil/yabani alt takson kayıtları çıkarıldı (${countryCode}: ${scExcl.toLocaleString('tr-TR')}, Küresel: ${glExcl.toLocaleString('tr-TR')})`
+          );
+        } else if (scExcl > 0) {
+          itemNoteParts.push(
+            `Karşıt evcil/yabani alt takson kayıtları çıkarıldı (${countryCode}: ${scExcl.toLocaleString('tr-TR')})`
+          );
+        } else if (glExcl > 0) {
+          itemNoteParts.push(
+            `Küresel sayıdan karşıt evcil/yabani alt takson kayıtları (${glExcl.toLocaleString('tr-TR')}) çıkarıldı`
+          );
+        }
+      } else if (scopeAdj?.status === 'EXCLUDED' && scopeAdj.excludedCount > 0) {
+        itemNoteParts.push(
+          `Karşıt evcil/yabani alt takson kayıtları (${scopeAdj.excludedCount.toLocaleString('tr-TR')}) çıkarıldı`
+        );
+      }
+
+      const issueAdjs = [scopeAdj, countryCode ? globalAdj : undefined].filter(
+        (a): a is MixedParentDiscoveryAdjustment => Boolean(a)
+      );
+      if (issueAdjs.some(a => a.status === 'NULL_PRESENT')) {
+        hasExclSubspeciesError = true;
+        hasMixedNullFallback = true;
+        itemNoteParts.push(
+          'acceptedTaxonKey değeri eksik kayıtlar bulunduğundan alt takson ayrıştırması uygulanamadı; ham sayı korundu'
+        );
+      } else if (issueAdjs.some(a => a.status === 'INCOMPLETE_FACET')) {
+        hasExclSubspeciesError = true;
+        hasMixedIncompleteFacet = true;
+        itemNoteParts.push(
+          'Karşıt evcil/yabani alt takson faseti eksiksiz alınamadığından ayrıştırma uygulanamadı; ham sayı korundu'
+        );
+      } else if (issueAdjs.some(a => a.status === 'API_ERROR')) {
+        hasExclSubspeciesError = true;
+        hasMixedApiError = true;
+        itemNoteParts.push(
+          'Karşıt evcil/yabani alt takson verisi geçici GBIF hatası nedeniyle çıkarılamadı; ham sayı korundu'
+        );
+      }
+
+      const scSyn = scopeAdj?.synonymCount ?? 0;
+      const glSyn = globalAdj?.synonymCount ?? 0;
+      if (countryCode) {
+        if (scSyn > 0 && glSyn > 0) {
+          itemNoteParts.push(
+            `Doğrudan ana türe bağlanan evcil sinonim kayıtları ayrılamadığı için sayıya dahildir (${countryCode}: ${scSyn.toLocaleString('tr-TR')}, Küresel: ${glSyn.toLocaleString('tr-TR')})`
+          );
+        } else if (scSyn > 0) {
+          itemNoteParts.push(
+            `Doğrudan ana türe bağlanan ${scSyn.toLocaleString('tr-TR')} evcil sinonim kaydı ayrılamadığı için sayıya dahildir`
+          );
+        } else if (glSyn > 0) {
+          itemNoteParts.push(
+            `Küreselde doğrudan ana türe bağlanan ${glSyn.toLocaleString('tr-TR')} evcil sinonim kaydı ayrılamadığı için sayıya dahildir`
+          );
+        }
+      } else if (scSyn > 0) {
+        itemNoteParts.push(
+          `Doğrudan ana türe bağlanan ${scSyn.toLocaleString('tr-TR')} evcil sinonim kaydı ayrılamadığı için sayıya dahildir`
+        );
+      }
+
+      if (itemNoteParts.length > 0) {
+        item.excludedSubspeciesNote = itemNoteParts.join('. ');
       }
     }
 
@@ -8808,7 +7485,7 @@ export async function discoverSpeciesByGroup(
   }
 
   const occurrenceEnrichmentStatus: 'OK' | 'PARTIAL_ERROR' | 'ERROR' =
-    scopeErrCount === 0 && !globalBatch?.hasErrors && totalOccurrencesStatus === 'OK'
+    scopeErrCount === 0 && !globalBatch?.hasErrors && totalOccurrencesStatus === 'OK' && !hasExclSubspeciesError
       ? 'OK'
       : scopeOkCount === 0 && (scopeErrCount > 0 || totalOccurrencesStatus === 'ERROR')
         ? 'ERROR'
@@ -8874,16 +7551,16 @@ export async function discoverSpeciesByGroup(
 
   const rawBackboneSum = pool.taxonCursors.reduce((acc, c) => acc + (c.apiTotalCount || 0), 0);
   // GBIF Backbone sorgu eşleşme sayısı (fosil/kapsam filtrelerinden önceki ham API eşleşmesi; sayfalama boyunca sabit kalır)
-  const backboneMatchCount = isDirectFiniteList ? totalDiscovered : rawBackboneSum;
+  const backboneMatchCount = isDirectFiniteList ? totalDiscovered : Math.max(rawBackboneSum, totalDiscovered);
   // Filtrelenmiş kesin toplam yalnızca tüm katalog tarandığında (ve 100k API sınırı veya katalog hatası kesintisi yoksa) belirlenir; tahmin yürütülmez
-  const filteredCatalogCount: number | null =
-    !hasMore &&
+  const isCatalogScanComplete =
+    !hasMoreBackbone &&
     pool.nextRawCandidateIndex >= pool.rawCandidates.length &&
     !pool.hitOffsetLimit &&
     !pool.serverErrorReached &&
-    !pool.catalogErrorMessage
-      ? totalDiscovered
-      : null;
+    !pool.catalogErrorMessage &&
+    (!isDirectFiniteList || pool.allowedResolved);
+  const filteredCatalogCount: number | null = isCatalogScanComplete ? totalDiscovered : null;
   const backboneTotalCount = backboneMatchCount;
   const offsetLimitReached = pool.hitOffsetLimit && !hasMoreBackbone;
   const serverErrorReached = pool.serverErrorReached;
@@ -8901,8 +7578,11 @@ export async function discoverSpeciesByGroup(
         `${activeGroup.label} için filtreler sonrası katalogda toplam ${filteredCatalogCount.toLocaleString('tr-TR')} tür doğrulandı (GBIF Backbone ham eşleşme: ${backboneMatchCount.toLocaleString('tr-TR')}); ${scopeTotalSummaryText}`
       );
     } else {
+      const backboneSummaryClause = rawBackboneSum > 0
+        ? `GBIF Backbone ham sorgu eşleşmesi: ~${backboneMatchCount.toLocaleString('tr-TR')} tür, `
+        : '';
       noticeParts.push(
-        `${activeGroup.label} için şu ana kadar ${totalDiscovered.toLocaleString('tr-TR')} kabul edilmiş tür doğrulandı (GBIF Backbone ham sorgu eşleşmesi: ~${backboneMatchCount.toLocaleString('tr-TR')} tür, fosil/kapsam filtreleri tarama ilerledikçe uygulanır); ${scopeTotalSummaryText}`
+        `${activeGroup.label} için şu ana kadar ${totalDiscovered.toLocaleString('tr-TR')} kabul edilmiş tür doğrulandı (${backboneSummaryClause}fosil/kapsam filtreleri tarama ilerledikçe uygulanır); ${scopeTotalSummaryText}`
       );
     }
   } else if (!catalogErrorMessage) {
@@ -8927,6 +7607,57 @@ export async function discoverSpeciesByGroup(
   if (scopeErrCount > 0 || globalBatch?.hasErrors) {
     noticeParts.push(
       'Bazı türler için GBIF gözlem sayısı servisinden yanıt alınamadı; ilgili türler katalogdan çıkarılmadı ve "Veri alınamadı" olarak işaretlendi.'
+    );
+  }
+  if (domesticExcludedScopeCount > 0) {
+    noticeParts.push(
+      `${countryName} kapsamında ${domesticExcludedScopeCount.toLocaleString('tr-TR')} evcil tür kaydı (Felis catus) yabani gruptan hariç tutuldu; evcil türleri "Evcil Kedi" veya "Tüm Kediler" sekmelerinden inceleyebilirsiniz.`
+    );
+  }
+  if (!isWhitelistOrSingleSpecies && mixedExcludedScopeTotal > 0) {
+    noticeParts.push(
+      `Üst grup toplamı (${activeGroup.label}) ilgili taksonomik grubun tüm alt taksonlarını kapsar; sayfadaki karışık tür kartlarından ise karşıt evcil/yabani alt taksonlara ait ${mixedExcludedScopeTotal.toLocaleString('tr-TR')} kayıt çıkarılmıştır.`
+    );
+  }
+  if (mixedSynonymScopeTotal > 0 || mixedSynonymGlobalTotal > 0) {
+    const synDetail = countryCode && mixedSynonymScopeTotal > 0 && mixedSynonymGlobalTotal > 0
+      ? `(${countryName}: ${mixedSynonymScopeTotal.toLocaleString('tr-TR')}, Küresel: ${mixedSynonymGlobalTotal.toLocaleString('tr-TR')})`
+      : mixedSynonymScopeTotal > 0
+        ? `(${mixedSynonymScopeTotal.toLocaleString('tr-TR')} kayıt)`
+        : `(Küresel: ${mixedSynonymGlobalTotal.toLocaleString('tr-TR')} kayıt)`;
+    noticeParts.push(
+      `GBIF taksonomisinde acceptedTaxonKey değeri doğrudan ana türe bağlanan evcil sinonimlere (Sus domesticus / Gallus domesticus) ait kayıtlar ${synDetail} sorgu katmanında ayrılamadığı için sayıya dahildir.`
+    );
+  }
+  if (hasExclSubspeciesError) {
+    if (hasDomesticExclError) {
+      noticeParts.push(
+        'Evcil tür kayıtları geçici GBIF hatası nedeniyle kapsam toplamından düşülemedi; toplam sayı ham arşiv sayısını yansıtmaktadır.'
+      );
+    }
+    if (hasMixedNullFallback) {
+      noticeParts.push(
+        'Karışık türlerin bazılarında acceptedTaxonKey değeri eksik kayıtlar bulunduğundan yaklaşık çıkarma yapılmadı; ham kayıt sayıları korundu.'
+      );
+    }
+    if (hasMixedIncompleteFacet) {
+      noticeParts.push(
+        'ACCEPTED_TAXON_KEY faset yanıtı eksiksiz alınamadığından yaklaşık çıkarma yapılmadı; ilgili tür kartlarında ham sayı korundu.'
+      );
+    }
+    if (hasMixedApiError) {
+      noticeParts.push(
+        'Bazı karışık türler için alt takson ayrıştırması geçici GBIF hatası nedeniyle uygulanamadı; ilgili kartlarda ham sayı korundu.'
+      );
+    }
+  }
+  if (includeFossilOnly) {
+    noticeParts.push(
+      'Fosil kayıtları dahil edildi: GBIF üzerindeki tüm basisOfRecord türleri kapsanır; bu nedenle yalnızca FOSSIL_SPECIMEN değil tarihsel/paleobiyolojik MATERIAL_CITATION kayıtları da sayımlara dahildir.'
+    );
+  } else {
+    noticeParts.push(
+      'Fosil dışı arşiv kapsamı uygulanmaktadır: FOSSIL_SPECIMEN ve MATERIAL_CITATION kayıtları hariç tutulur; genel arşiv kaydı niteliğindeki OCCURRENCE değerleri ile gözlem ve örnek kayıtları kapsanır.'
     );
   }
   if (pool.filteredFossilCount > 0) {

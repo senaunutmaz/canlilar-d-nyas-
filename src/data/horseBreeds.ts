@@ -377,6 +377,39 @@ export const HORSE_BREEDS_CATALOG: HorseBreedRecord[] = [
     sourceUrl: 'https://en.wikipedia.org/wiki/Icelandic_horse',
     sourceName: 'Wikipedia / Wikimedia Commons',
   },
+  {
+    slug: 'tibet-ati',
+    classificationKind: 'DOMESTIC_BREED',
+    scientificSpecies: 'Equus caballus',
+    scientificClassificationLabel: 'Equus caballus Linnaeus, 1758 (Evcil Dağ / Pony Irkı)',
+    turkishName: 'Tibet Atı',
+    internationalName: 'Tibetan Pony',
+    aliases: [
+      'tibet atı',
+      'tibet ati',
+      'tibetan horse',
+      'tibetan pony',
+      'tibet pony',
+      'riwoche horse',
+      'riwoche atı',
+      'nangchen horse',
+    ],
+    category: 'pony_feral_nordic',
+    categoryLabel: 'Pony, Ada & Yabanıllaşmış Popülasyonlar',
+    originCountryOrRegion: 'Tibet Platosu (Yüksek Rakımlı Asya)',
+    distinguishingTraits: [
+      'Yüksek rakımlı ve soğuk Tibet Platosu koşullarına uyum sağlamış dayanıklı evcil dağ atı / pony soyu',
+      'Kompakt gövde, güçlü ciğer kapasitesi ve dik dağ patikalarında yüksek denge',
+      'Ayrı bir biyolojik tür değildir; yabani Tibet Yaban Eşeği / Kiang (Equus kiang) ile karıştırılmamalıdır',
+    ],
+    summary:
+      'Tibet Platosu’na özgü geleneksel evcil at popülasyonlarını ve yerel dağ atı soylarını (Tibetan Pony / Riwoche / Nangchen hatları) temsil eden Tibet Atı, evcil at (Equus caballus) türüne ait dayanıklı bir yüksek irtifa ırkıdır. Aynı bölgedeki yabani Equus kiang (Tibet Yaban Eşeği) türünden biyolojik olarak ayrıdır.',
+    distributionAndPopulationNote:
+      'Tibet Atı ayrı bir biyolojik tür değil Equus caballus türüne ait bir evcil ırk/popülasyon grubudur; bu nedenle GBIF üzerinde ırk düzeyinde ayrı gözlem veya dağılım sayacı bulunmamaktadır. Doğrulanmış güncel küresel popülasyon sayımı sunulmamaktadır.',
+    wikipediaTitle: 'Tibetan pony',
+    sourceUrl: 'https://en.wikipedia.org/wiki/Tibetan_pony',
+    sourceName: 'Wikipedia / Wikimedia Commons',
+  },
 ];
 
 function foldTr(text: string): string {

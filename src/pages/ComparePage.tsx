@@ -1,8 +1,8 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { SpeciesComparison } from '../components/SpeciesComparison';
 import { SpeciesAnalysis, SearchErrorType } from '../types/biodiversity';
-import { Scale, Compass, AlertCircle } from 'lucide-react';
+import { Scale, Compass, AlertCircle, Search } from 'lucide-react';
 
 interface ComparePageProps {
   primaryAnalysis: SpeciesAnalysis | null;
@@ -13,6 +13,7 @@ interface ComparePageProps {
   errorMessage?: string | null;
   errorType?: SearchErrorType | null;
   onSearch: (query: string, country: string) => void;
+  onCountryChange: (country: string) => void;
   onRetry?: () => void;
   activeCountry: string;
 }
@@ -25,25 +26,92 @@ export const ComparePage: React.FC<ComparePageProps> = ({
   isLoading = false,
   errorMessage,
   errorType,
+  onSearch,
+  onCountryChange,
   onRetry,
   activeCountry,
 }) => {
   const navigate = useNavigate();
+  const [searchInput, setSearchInput] = useState<string>('');
   const isApiError = errorType === 'ERROR';
+
+  const handleSearchSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (searchInput.trim()) {
+      onSearch(searchInput.trim(), activeCountry);
+    }
+  };
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-8">
-      <div className="bg-white rounded-3xl p-6 sm:p-8 border border-[#D6E4DC] shadow-sm">
-        <div className="inline-flex items-center gap-2 text-xs font-mono uppercase tracking-wider text-[#9A631A] font-semibold mb-2">
-          <Scale className="w-3.5 h-3.5" />
-          <span>İki Canlı Türünü Yan Yana Kıyaslayın</span>
+      <div className="bg-white rounded-3xl p-6 sm:p-8 border border-[#D6E4DC] shadow-sm flex flex-col lg:flex-row lg:items-center justify-between gap-6">
+        <div>
+          <div className="inline-flex items-center gap-2 text-xs font-mono uppercase tracking-wider text-[#9A631A] font-semibold mb-2">
+            <Scale className="w-3.5 h-3.5" />
+            <span>İki Canlı Türünü Yan Yana Kıyaslayın</span>
+          </div>
+          <h1 className="text-3xl font-extrabold text-[#1E332B] tracking-tight">
+            Tür Karşılaştırma Modülü
+          </h1>
+          <p className="text-sm text-[#556B62] mt-1.5 max-w-xl leading-relaxed">
+            {primaryAnalysis ? (
+              <>1. Tür: <strong className="text-[#247A63]">{primaryAnalysis.species.turkishName || primaryAnalysis.species.canonicalName}</strong> (<em>{primaryAnalysis.species.scientificName}</em>) — {primaryAnalysis.countryName} kapsamı karşılaştırma analizi.</>
+            ) : (
+              'GBIF açık veri arşivinden iki farklı türün gözlem sayılarını, coğrafi dağılımlarını, IUCN statülerini ve 13 yönerge metriğini karşılaştırın.'
+            )}
+          </p>
         </div>
-        <h1 className="text-3xl font-extrabold text-[#1E332B] tracking-tight">
-          Tür Karşılaştırma Modülü
-        </h1>
-        <p className="text-sm text-[#556B62] mt-1.5 max-w-xl leading-relaxed">
-          GBIF açık veri arşivinden iki farklı türün gözlem sayılarını, coğrafi dağılımlarını, IUCN statülerini ve 13 yönerge metriğini karşılaştırın.
-        </p>
+
+        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3 shrink-0">
+          {/* Country Scope Toggle */}
+          <div className="flex items-center gap-1 p-1 bg-[#F5F9F4] rounded-xl border border-[#D6E4DC]">
+            <button
+              type="button"
+              disabled={isLoading || isLoadingSecondary}
+              onClick={() => onCountryChange('TR')}
+              className={`px-3 py-2 rounded-lg text-xs font-bold transition-all cursor-pointer disabled:opacity-50 ${
+                activeCountry === 'TR'
+                  ? 'bg-[#247A63] text-white shadow-xs'
+                  : 'text-[#556B62] hover:text-[#1E332B]'
+              }`}
+            >
+              Türkiye (TR)
+            </button>
+            <button
+              type="button"
+              disabled={isLoading || isLoadingSecondary}
+              onClick={() => onCountryChange('')}
+              className={`px-3 py-2 rounded-lg text-xs font-bold transition-all cursor-pointer disabled:opacity-50 ${
+                activeCountry === ''
+                  ? 'bg-[#247A63] text-white shadow-xs'
+                  : 'text-[#556B62] hover:text-[#1E332B]'
+              }`}
+            >
+              Tüm Dünya (Global)
+            </button>
+          </div>
+
+          {/* Quick Primary Species Search */}
+          <form onSubmit={handleSearchSubmit} className="flex items-center gap-2 bg-[#F5F9F4] p-1.5 rounded-2xl border border-[#D6E4DC] shrink-0">
+            <div className="relative flex items-center flex-1">
+              <Search className="w-4 h-4 text-[#247A63] absolute left-3 pointer-events-none" />
+              <input
+                type="text"
+                value={searchInput}
+                onChange={(e) => setSearchInput(e.target.value)}
+                placeholder="1. türü değiştir (örn: Bozayı, Kurt)..."
+                className="w-44 sm:w-56 pl-9 pr-3 py-2 bg-transparent text-[#1E332B] placeholder-[#556B62]/65 text-xs focus:outline-none font-medium"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={isLoading || !searchInput.trim()}
+              className="px-4 py-2 bg-[#247A63] hover:bg-[#1D6350] disabled:bg-[#DDEFE3] disabled:text-[#556B62] text-white font-bold text-xs rounded-xl transition-all cursor-pointer disabled:cursor-not-allowed"
+            >
+              Yükle
+            </button>
+          </form>
+        </div>
       </div>
 
       {isLoading ? (

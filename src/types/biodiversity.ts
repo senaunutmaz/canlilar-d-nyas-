@@ -17,6 +17,9 @@ export interface SpeciesInfo {
   family?: string;
   genus?: string;
   rank?: string;
+  parentKey?: number;
+  speciesKey?: number;
+  speciesName?: string;
   taxonomicStatus?: string;
   matchType?: string;
   confidence?: number;

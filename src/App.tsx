@@ -14,6 +14,7 @@ import { AnalysisPage } from './pages/AnalysisPage';
 import { ComparePage } from './pages/ComparePage';
 import { ConservationPage } from './pages/ConservationPage';
 import { HorseBreedDetailPage } from './pages/HorseBreedDetailPage';
+import { NotFoundPage } from './pages/NotFoundPage';
 
 import { fetchSpeciesAnalysis, resolveSearchIntent } from './services/gbif';
 import { isHorseBreedCatalogQuery, resolveHorseBreedQuery } from './data/horseBreeds';
@@ -22,6 +23,7 @@ import { SpeciesAnalysis, SearchErrorType } from './types/biodiversity';
 const STORAGE_SPECIES_KEY = 'canli_atlasi_species';
 const STORAGE_COUNTRY_KEY = 'canli_atlasi_country';
 const STORAGE_COMMON_NAME_KEY = 'canli_atlasi_common_name';
+const STORAGE_EXPLORE_QUERY_KEY = 'canli_atlasi_explore_query';
 
 function readStoredValue(key: string, fallback: string): string {
   try {
@@ -42,6 +44,14 @@ function writeStoredSelection(species: string, country: string, commonName: stri
   }
 }
 
+function writeStoredExploreQuery(query: string): void {
+  try {
+    sessionStorage.setItem(STORAGE_EXPLORE_QUERY_KEY, query);
+  } catch {
+    // sessionStorage erişilemezse sessizce geç
+  }
+}
+
 interface ExecuteSearchOptions {
   updateUrl?: boolean;
   navigateToAnalysis?: boolean;
@@ -56,13 +66,13 @@ function MainRouter() {
 
   const [primaryAnalysis, setPrimaryAnalysis] = useState<SpeciesAnalysis | null>(null);
   const [secondaryAnalysis, setSecondaryAnalysis] = useState<SpeciesAnalysis | null>(null);
-  const [isCompareMode, setIsCompareMode] = useState<boolean>(false);
 
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [isLoadingSecondary, setIsLoadingSecondary] = useState<boolean>(false);
   const [activeCountry, setActiveCountry] = useState<string>(() => readStoredValue(STORAGE_COUNTRY_KEY, 'TR'));
   const [lastSpeciesName, setLastSpeciesName] = useState<string>(() => readStoredValue(STORAGE_SPECIES_KEY, ''));
   const [lastCommonName, setLastCommonName] = useState<string>(() => readStoredValue(STORAGE_COMMON_NAME_KEY, ''));
+  const [lastExploreQuery, setLastExploreQuery] = useState<string>(() => readStoredValue(STORAGE_EXPLORE_QUERY_KEY, ''));
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [errorType, setErrorType] = useState<SearchErrorType | null>(null);
   const [lastAttemptedSearch, setLastAttemptedSearch] = useState<{
@@ -85,6 +95,13 @@ function MainRouter() {
     const countryParam = searchParams.get('country');
 
     if (location.pathname === '/kesfet' || location.pathname.startsWith('/at-irklari')) {
+      if (location.pathname === '/kesfet') {
+        const exploreQueryParam = searchParams.get('q')?.trim();
+        if (exploreQueryParam && exploreQueryParam !== lastExploreQuery) {
+          setLastExploreQuery(exploreQueryParam);
+          writeStoredExploreQuery(exploreQueryParam);
+        }
+      }
       if (countryParam !== null && countryParam !== activeCountry) {
         setActiveCountry(countryParam);
       }
@@ -114,6 +131,7 @@ function MainRouter() {
       const requestKey = `${speciesParam.toLowerCase()}::${targetCountry}::${effectiveCommonName.toLowerCase()}`;
 
       if (!isAlreadyLoaded && inFlightKeyRef.current !== requestKey) {
+        inFlightKeyRef.current = requestKey;
         executeSearch(speciesParam, targetCountry, {
           updateUrl: false,
           navigateToAnalysis: false,
@@ -140,16 +158,20 @@ function MainRouter() {
         if (activeCommon) nextParams.set('commonName', activeCommon);
         setSearchParams(nextParams, { replace: true });
       } else {
-        executeSearch(targetSpecies, targetCountry, {
-          updateUrl: true,
-          navigateToAnalysis: false,
-          commonName: activeCommon,
-          clearCommonName: !activeCommon,
-        });
+        const fallbackRequestKey = `${targetSpecies.toLowerCase()}::${targetCountry}::${activeCommon.toLowerCase()}`;
+        if (inFlightKeyRef.current !== fallbackRequestKey) {
+          inFlightKeyRef.current = fallbackRequestKey;
+          executeSearch(targetSpecies, targetCountry, {
+            updateUrl: true,
+            navigateToAnalysis: false,
+            commonName: activeCommon,
+            clearCommonName: !activeCommon,
+          });
+        }
       }
       return;
     }
-  }, [location.pathname, searchParams]);
+  }, [location.pathname, searchParams, activeCountry, lastExploreQuery]);
 
   const executeSearch = async (
     query: string,
@@ -255,9 +277,7 @@ function MainRouter() {
       const canonicalOrSci = data.species.canonicalName || data.species.scientificName;
       const storedCommonName =
         preferredCommonName &&
-        preferredCommonName.toLowerCase() !== canonicalOrSci.toLowerCase() &&
-        (canonicalOrSci.toLowerCase() === cleanQuery.toLowerCase() ||
-          targetQuery.toLowerCase() === canonicalOrSci.toLowerCase())
+        preferredCommonName.toLowerCase() !== canonicalOrSci.toLowerCase()
           ? preferredCommonName
           : '';
       inFlightKeyRef.current = null;
@@ -277,7 +297,7 @@ function MainRouter() {
         setSearchParams(nextUrlParams, { replace: true });
       }
 
-      if (isCompareMode && secondaryAnalysis) {
+      if (location.pathname === '/karsilastir' && secondaryAnalysis) {
         const secName = secondaryAnalysis.species.canonicalName || secondaryAnalysis.species.scientificName;
         if (secondaryAnalysis.countryCode !== country) {
           setIsLoadingSecondary(true);
@@ -325,6 +345,13 @@ function MainRouter() {
     }
     const preservedCommonName =
       targetQuery.toLowerCase() === lastSpeciesName.toLowerCase() ? lastCommonName : '';
+    if (isSpeciesViewRoute) {
+      const nextParams = new URLSearchParams({ species: targetQuery, country: nextCountry });
+      if (preservedCommonName) {
+        nextParams.set('commonName', preservedCommonName);
+      }
+      setSearchParams(nextParams, { replace: true });
+    }
     executeSearch(targetQuery, nextCountry, {
       updateUrl: isSpeciesViewRoute,
       navigateToAnalysis: false,
@@ -333,28 +360,16 @@ function MainRouter() {
     });
   };
 
-  const handleSelectSecondary = async (scientificName: string) => {
+  const handleSelectSecondary = async (scientificName: string, countryCode: string = activeCountry) => {
     setIsLoadingSecondary(true);
     try {
-      const data = await fetchSpeciesAnalysis(scientificName, activeCountry);
+      const data = await fetchSpeciesAnalysis(scientificName, countryCode);
       setSecondaryAnalysis(data);
     } catch (err) {
       console.error('Secondary species error:', err);
       throw err;
     } finally {
       setIsLoadingSecondary(false);
-    }
-  };
-
-  const handleToggleCompare = () => {
-    const nextMode = !isCompareMode;
-    setIsCompareMode(nextMode);
-    if (nextMode && !secondaryAnalysis && primaryAnalysis) {
-      const defaultSecondary =
-        primaryAnalysis.species.canonicalName === 'Ursus arctos'
-          ? 'Canis lupus'
-          : 'Ursus arctos';
-      handleSelectSecondary(defaultSecondary);
     }
   };
 
@@ -384,13 +399,10 @@ function MainRouter() {
     <div className="min-h-screen bg-[#F5F9F4] text-[#1E332B] flex flex-col font-sans selection:bg-[#247A63] selection:text-white">
       {/* Navigation Bar */}
       <Navbar
-        onQuickSearch={(query) => executeSearch(query, activeCountry, { updateUrl: true, navigateToAnalysis: true, clearCommonName: true })}
-        isCompareMode={isCompareMode}
-        onToggleCompare={handleToggleCompare}
-        onSelectSpecies={(sciName) => executeSearch(sciName, activeCountry, { updateUrl: true, navigateToAnalysis: true, clearCommonName: true })}
         activeSpecies={activeSpeciesForNav}
         activeCountry={activeCountry}
         activeCommonName={activeSpeciesForNav?.toLowerCase() === lastSpeciesName.toLowerCase() ? lastCommonName : ''}
+        activeExploreQuery={lastExploreQuery}
       />
 
       {/* Main Multi-Page Content Router */}
@@ -472,6 +484,7 @@ function MainRouter() {
                 errorMessage={errorMessage}
                 errorType={errorType}
                 onSearch={(q, c) => executeSearch(q, c, { updateUrl: true, navigateToAnalysis: false, clearCommonName: true })}
+                onCountryChange={handleCountryChange}
                 onRetry={handleRetryLastSearch}
                 activeCountry={activeCountry}
               />
@@ -508,17 +521,7 @@ function MainRouter() {
           />
           <Route
             path="*"
-            element={
-              <HomePage
-                onSearch={(q, c) => executeSearch(q, c, { updateUrl: true, navigateToAnalysis: true, clearCommonName: true })}
-                isLoading={isLoading}
-                activeCountry={activeCountry}
-                onCountryChange={handleCountryChange}
-                errorMessage={errorMessage}
-                errorType={errorType}
-                onRetry={handleRetryLastSearch}
-              />
-            }
+            element={<NotFoundPage activeCountry={activeCountry} />}
           />
         </Routes>
       </main>

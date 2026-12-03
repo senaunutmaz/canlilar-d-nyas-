@@ -1,20 +1,21 @@
 import React, { useState } from 'react';
-import { NavLink, useNavigate } from 'react-router-dom';
-import { Compass, Scale, Menu, X } from 'lucide-react';
+import { NavLink } from 'react-router-dom';
+import { Compass, Menu, X } from 'lucide-react';
 
 interface NavbarProps {
-  onQuickSearch: (query: string) => void;
-  isCompareMode: boolean;
-  onToggleCompare: () => void;
-  onSelectSpecies?: (scientificName: string) => void;
   activeSpecies?: string;
   activeCountry?: string;
   activeCommonName?: string;
+  activeExploreQuery?: string;
 }
 
-export const Navbar: React.FC<NavbarProps> = ({ activeSpecies, activeCountry, activeCommonName }) => {
+export const Navbar: React.FC<NavbarProps> = ({
+  activeSpecies,
+  activeCountry,
+  activeCommonName,
+  activeExploreQuery,
+}) => {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const navigate = useNavigate();
 
   const speciesParams = (() => {
     if (!activeSpecies) return '';
@@ -27,9 +28,19 @@ export const Navbar: React.FC<NavbarProps> = ({ activeSpecies, activeCountry, ac
     }
     return `?${params.toString()}`;
   })();
-  const exploreParams = activeCountry !== undefined
-    ? `?country=${encodeURIComponent(activeCountry)}`
-    : '';
+  const exploreParams = (() => {
+    const cleanExploreQuery = activeExploreQuery?.trim();
+    if (!cleanExploreQuery) {
+      return activeCountry !== undefined
+        ? `?country=${encodeURIComponent(activeCountry)}`
+        : '';
+    }
+    const params = new URLSearchParams({ q: cleanExploreQuery });
+    if (activeCountry !== undefined) {
+      params.set('country', activeCountry);
+    }
+    return `?${params.toString()}`;
+  })();
 
   const handleLinkClick = () => {
     setMobileMenuOpen(false);
@@ -87,27 +98,15 @@ export const Navbar: React.FC<NavbarProps> = ({ activeSpecies, activeCountry, ac
           </NavLink>
         </nav>
 
-        {/* Actions & Mobile Hamburger Toggle */}
-        <div className="flex items-center gap-3 shrink-0">
-          <button
-            type="button"
-            onClick={() => {
-              handleLinkClick();
-              navigate(`/karsilastir${speciesParams}`);
-            }}
-            className="hidden sm:flex px-4 py-2 text-xs font-semibold rounded-xl bg-[#247A63] hover:bg-[#1D6350] text-white shadow-xs transition-all items-center gap-1.5 whitespace-nowrap cursor-pointer"
-          >
-            <Scale className="w-3.5 h-3.5" />
-            <span>Karşılaştır</span>
-          </button>
-
+        {/* Mobile Hamburger Toggle */}
+        <div className="flex items-center gap-3 shrink-0 xl:hidden">
           {/* Mobile Menu Button */}
           <button
             type="button"
             onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
             aria-expanded={mobileMenuOpen}
             aria-controls="mobile-navigation-menu"
-            className="xl:hidden p-2 rounded-xl bg-[#F5F9F4] border border-[#D6E4DC] text-[#247A63] hover:bg-[#DDEFE3] transition-colors cursor-pointer"
+            className="p-2 rounded-xl bg-[#F5F9F4] border border-[#D6E4DC] text-[#247A63] hover:bg-[#DDEFE3] transition-colors cursor-pointer"
             aria-label="Mobil Menü"
           >
             {mobileMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
